@@ -21,11 +21,12 @@ raise LoadError, "kloudlite.rb needs Ruby 3.0 or later, found #{RUBY_VERSION}" i
 
 require "json"
 require "net/http"
+require "securerandom"
 require "timeout"
 require "uri"
 
 module Kloudlite
-  VERSION = "0.5.0"
+  VERSION = "0.6.0"
   USER_AGENT = "kloudlite-sdk-ruby/#{VERSION}".freeze
   NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
 
@@ -85,7 +86,8 @@ module Kloudlite
 
   class Client
     attr_reader :workspaces, :environments, :netgroups, :volumes,
-                :secrets, :connectors, :capsules, :pipelines
+                :secrets, :connectors, :capsules, :pipelines,
+                :static_sandboxes, :code_boxes, :mcp_servers, :browser_sandboxes
 
     def initialize(base_url: nil, token: nil, timeout: 30)
       base_url = presence(base_url) || presence(ENV["KLOUDLITE_URL"])
@@ -109,6 +111,10 @@ module Kloudlite
       @connectors = Connectors.new(self)
       @capsules = Capsules.new(self)
       @pipelines = Pipelines.new(self)
+      @static_sandboxes = StaticSandboxes.new(self)
+      @code_boxes = CodeBoxes.new(self)
+      @mcp_servers = McpServers.new(self)
+      @browser_sandboxes = BrowserSandboxes.new(self)
     end
 
     # The ceiling and what is against it; +owner+ defaults to the caller's own.
@@ -626,6 +632,325 @@ module Kloudlite
     def at(method, netgroup, tail = "", body: nil)
       owner, name = owned(netgroup)
       @c.request(method, "/v1/netgroups/#{seg(name)}#{tail}", body: body, query: { owner: owner })
+    end
+  end
+
+  # Storage-only sandboxes of files, over /v1/static-sandboxes. A sandbox is named "name" (your
+  # own), "team/name" (a team's) or by its id.
+  class StaticSandboxes
+    include Names
+
+    def initialize(client)
+      @c = client
+    end
+
+    # 201 with the sandbox (its +id+); +from_sandbox+ ("[owner/]name[@ref]") makes it a clone of
+    # that snapshot (202).
+    def create(sandbox:, size_gb:, description: nil, labels: nil, from_sandbox: nil)
+      team, name = owned(sandbox)
+      @c.request("POST", "/v1/static-sandboxes",
+                 body: { name: name, team: team, size_gb: size_gb, description: description,
+                         labels: labels, from: from_sandbox }.compact)
+    end
+
+    # Your sandboxes (or +team+'s); +shared+ adds those shared with you.
+    def list(team: nil, shared: false)
+      @c.request("GET", "/v1/static-sandboxes", query: { team: team, shared: shared ? "1" : nil })
+    end
+
+    def get(sandbox:)
+      at("GET", sandbox)
+    end
+
+    # 202; its files and snapshots go with it.
+    def delete(sandbox:)
+      at("DELETE", sandbox)
+    end
+
+    # Grow while the quota has room; a shrink below the bytes it holds is a 409.
+    def resize(sandbox:, size_gb:)
+      at("PUT", sandbox, "/size", body: { size_gb: size_gb })
+    end
+
+    # Share it with +team+, +mode+ "read" or "write"; again changes the mode.
+    def share(sandbox:, team:, mode: "read")
+      at("PUT", sandbox, "/shares", body: { team: team, mode: mode })
+    end
+
+    def unshare(sandbox:, team:)
+      at("DELETE", sandbox, "/shares", body: { team: team })
+    end
+
+    # Its snapshots, newest first.
+    def snapshots(sandbox:)
+      at("GET", sandbox, "/snapshots")
+    end
+
+    def take_snapshot(sandbox:, message: nil, tag: nil)
+      at("POST", sandbox, "/snapshots", body: { message: message, tag: tag }.compact)
+    end
+
+    # Put +snapshot+ (a version, a tag or a snapshot id) back in place (202).
+    def restore(sandbox:, snapshot:)
+      at("POST", sandbox, "/restore", body: { from: snapshot })
+    end
+
+    # A new sandbox +to+ ("team/name" for a team's) from +snapshot+, else the newest (202).
+    def clone(sandbox:, to:, snapshot: nil, size_gb: nil)
+      team, name = owned(to)
+      at("POST", sandbox, "/clone", body: { to: name, team: team, from: snapshot, size_gb: size_gb }.compact)
+    end
+
+    private
+
+    def at(method, sandbox, tail = "", body: nil)
+      owner, name = owned(sandbox)
+      @c.request(method, "/v1/static-sandboxes/#{seg(name)}#{tail}", body: body, query: { owner: owner })
+    end
+  end
+
+  # JavaScript runtimes whose saved names and files outlive each cell, over /v1/code-boxes. A box
+  # is named "name", "team/name" or by its id ("cb-…"). An MCP attachment is
+  # { server: id, as: alias, vars: {…}, tools: […] }, all but +server+ optional.
+  class CodeBoxes
+    include Names
+
+    def initialize(client)
+      @c = client
+    end
+
+    # 201 with the box. +from_box+ (with +from_snapshot+, else its newest) makes a clone;
+    # +attach_kode+ (server default true) attaches Kode's own tools as "kode".
+    def create(box:, size_gb: nil, memory_mb: nil, cell_timeout_ms: nil, from_box: nil,
+               from_snapshot: nil, mcp: nil, attach_kode: nil)
+      team, name = owned(box)
+      limits = { memoryMb: memory_mb, cellTimeoutMs: cell_timeout_ms }.compact
+      @c.request("POST", "/v1/code-boxes",
+                 body: { name: name, team: team, sizeGb: size_gb, limits: limits.empty? ? nil : limits,
+                         from: from_box && { box: from_box, snapshot: from_snapshot }.compact,
+                         mcp: mcp, attachKode: attach_kode }.compact)
+    end
+
+    def list(team: nil)
+      @c.request("GET", "/v1/code-boxes", query: { team: team })
+    end
+
+    def get(box:)
+      at("GET", box)
+    end
+
+    # 202; its saved state and snapshots go with it.
+    def delete(box:)
+      at("DELETE", box)
+    end
+
+    def resize(box:, size_gb:)
+      at("PUT", box, "/size", body: { sizeGb: size_gb })
+    end
+
+    # Run one cell: a door from POST /door, then POST {url}/cells. A retry with the same
+    # +request_id+ (a fresh one by default) answers the first run's answer.
+    def run(box:, code:, timeout_ms: nil, request_id: nil)
+      door = at("POST", box, "/door")
+      Ide.new(url: door["url"], token: door["token"]).__send__(
+        :http, "POST", "/cells",
+        { code: code, timeoutMs: timeout_ms, requestId: request_id || SecureRandom.uuid }.compact
+      )
+    end
+
+    # Replace the box's MCP attachments.
+    def set_mcp(box:, attachments:)
+      at("PUT", box, "/mcp", body: attachments)
+    end
+
+    # Change one attachment's var overrides or tools; each given replaces.
+    def update_mcp(box:, alias_name:, vars: nil, tools: nil)
+      at("PATCH", box, "/mcp/#{seg(alias_name)}", body: { vars: vars, tools: tools }.compact)
+    end
+
+    def detach_mcp(box:, alias_name:)
+      at("DELETE", box, "/mcp/#{seg(alias_name)}")
+    end
+
+    # Check one attachment with its effective vars.
+    def check_mcp(box:, alias_name:)
+      at("POST", box, "/mcp/#{seg(alias_name)}/check")
+    end
+
+    # The saved names with kind and size; with +name+, that one's value.
+    def state(box:, name: nil)
+      at("GET", box, "/state", query: { name: name })
+    end
+
+    # The ledger entries after cell +since+ (default 0).
+    def ledger(box:, since: nil)
+      at("GET", box, "/ledger", query: { since: since })
+    end
+
+    def checkpoint(box:)
+      at("POST", box, "/checkpoint")
+    end
+
+    def snapshots(box:)
+      at("GET", box, "/snapshots")
+    end
+
+    def take_snapshot(box:, message: nil, tag: nil)
+      at("POST", box, "/snapshots", body: { message: message, tag: tag }.compact)
+    end
+
+    # +snapshot+ is a version, a tag or a snapshot id.
+    def restore(box:, snapshot:)
+      at("POST", box, "/restore", body: { from: snapshot })
+    end
+
+    private
+
+    def at(method, box, tail = "", body: nil, query: {})
+      owner, name = owned(box)
+      @c.request(method, "/v1/code-boxes/#{seg(name)}#{tail}", body: body, query: { owner: owner, **query })
+    end
+  end
+
+  # MCP servers that code boxes attach, over /v1/mcp-servers. A server is named "name",
+  # "team/name" or by its id. A var is { name:, default:, secret:, description: }; ${NAME} in
+  # +url+ or +headers+ is filled from it.
+  class McpServers
+    include Names
+
+    def initialize(client)
+      @c = client
+    end
+
+    # 201 { id, status }; the first check runs before the answer.
+    def create(server:, url:, description: nil, headers: nil, vars: nil, tools: nil, protocol_version: nil)
+      team, name = owned(server)
+      @c.request("POST", "/v1/mcp-servers",
+                 body: { name: name, team: team, url: url, description: description, headers: headers,
+                         vars: vars, tools: tools, protocolVersion: protocol_version }.compact)
+    end
+
+    # Your servers (or +team+'s) and the built-in "kode".
+    def list(team: nil)
+      @c.request("GET", "/v1/mcp-servers", query: { team: team })
+    end
+
+    def get(server:)
+      at("GET", server)
+    end
+
+    # Change the given fields, then re-check.
+    def update(server:, url: nil, description: nil, headers: nil, vars: nil, tools: nil, protocol_version: nil)
+      at("PATCH", server, body: { url: url, description: description, headers: headers, vars: vars,
+                                  tools: tools, protocolVersion: protocol_version }.compact)
+    end
+
+    # 204, or 409 IN_USE naming the boxes that attach it.
+    def delete(server:)
+      at("DELETE", server)
+    end
+
+    # Check it now with the defaults.
+    def check(server:)
+      at("POST", server, "/check")
+    end
+
+    # Its tools with input schemas, fetched live; +via+ ("box/alias") uses that attachment's vars.
+    def tools(server:, via: nil)
+      at("GET", server, "/tools", query: { via: via })
+    end
+
+    private
+
+    def at(method, server, tail = "", body: nil, query: {})
+      owner, name = owned(server)
+      @c.request(method, "/v1/mcp-servers/#{seg(name)}#{tail}", body: body, query: { owner: owner, **query })
+    end
+  end
+
+  # Cloud Chromium browsers that keep cookies, storage, tabs and downloads, over
+  # /v1/browser-sandboxes. A sandbox is named "name", "team/name" or by its id.
+  class BrowserSandboxes
+    include Names
+
+    def initialize(client)
+      @c = client
+    end
+
+    # 201; it starts running unless +running+ is false. +viewport+ is { width:, height: };
+    # +from_box+ (a sandbox, with +from_snapshot+) starts it as a copy of a snapshot.
+    def create(sandbox:, size_gb:, locale: nil, timezone: nil, viewport: nil, tabs: nil, memory_mb: nil,
+               running: nil, idle_stop_minutes: nil, from_box: nil, from_snapshot: nil)
+      team, name = owned(sandbox)
+      limits = { tabs: tabs, memoryMb: memory_mb }.compact
+      @c.request("POST", "/v1/browser-sandboxes",
+                 body: { name: name, team: team, sizeGb: size_gb, locale: locale, timezone: timezone,
+                         viewport: viewport, limits: limits.empty? ? nil : limits, running: running,
+                         idleStopMinutes: idle_stop_minutes,
+                         from: from_box && { box: from_box, snapshot: from_snapshot }.compact }.compact)
+    end
+
+    def list(team: nil)
+      @c.request("GET", "/v1/browser-sandboxes", query: { team: team })
+    end
+
+    def get(sandbox:)
+      at("GET", sandbox)
+    end
+
+    # 202; its state, downloads and snapshots go with it.
+    def delete(sandbox:)
+      at("DELETE", sandbox)
+    end
+
+    def resize(sandbox:, size_gb:)
+      at("PUT", sandbox, "/size", body: { sizeGb: size_gb })
+    end
+
+    # Minutes unused before a running browser stops itself (0..=1440, 0 never); from the next start.
+    def set_idle(sandbox:, minutes:)
+      at("PATCH", sandbox, body: { idleStopMinutes: minutes })
+    end
+
+    # 409 RUNNING_LIMIT past 3 running; 503 NO_CAPACITY means try again.
+    def start(sandbox:)
+      at("POST", sandbox, "/start")
+    end
+
+    # Saves the state and closes the browser.
+    def stop(sandbox:)
+      at("POST", sandbox, "/stop")
+    end
+
+    # One action of the browser tool, e.g. act(sandbox: s, action: "navigate", url: u); every
+    # other keyword is that action's own argument.
+    def act(sandbox:, action:, **args)
+      at("POST", sandbox, "/actions", body: { **args, action: action }.compact)
+    end
+
+    # "take": a person takes control from the agent; "release" hands it back.
+    def control(sandbox:, action:)
+      at("POST", sandbox, "/control", body: { action: action })
+    end
+
+    def snapshots(sandbox:)
+      at("GET", sandbox, "/snapshots")
+    end
+
+    def take_snapshot(sandbox:, message: nil, tag: nil)
+      at("POST", sandbox, "/snapshots", body: { message: message, tag: tag }.compact)
+    end
+
+    # +snapshot+ is a version, a tag or a snapshot id.
+    def restore(sandbox:, snapshot:)
+      at("POST", sandbox, "/restore", body: { from: snapshot })
+    end
+
+    private
+
+    def at(method, sandbox, tail = "", body: nil)
+      owner, name = owned(sandbox)
+      @c.request(method, "/v1/browser-sandboxes/#{seg(name)}#{tail}", body: body, query: { owner: owner })
     end
   end
 

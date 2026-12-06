@@ -42,6 +42,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.NoSuchElementException;
 import java.util.Spliterator;
 import java.util.Spliterators;
@@ -49,7 +50,7 @@ import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
 public class Kloudlite {
-    public static final String VERSION = "0.5.0";
+    public static final String VERSION = "0.6.0";
     static final String NO_LOGIN = "no Kloudlite login: pass token(), set KLOUDLITE_TOKEN, or run kloudlite login";
 
     static {
@@ -90,6 +91,10 @@ public class Kloudlite {
     private final Connectors connectors = new Connectors();
     private final Capsules capsules = new Capsules();
     private final Pipelines pipelines = new Pipelines();
+    private final StaticSandboxes staticSandboxes = new StaticSandboxes();
+    private final CodeBoxes codeBoxes = new CodeBoxes();
+    private final McpServers mcpServers = new McpServers();
+    private final BrowserSandboxes browserSandboxes = new BrowserSandboxes();
 
     /** The login of {@code kloudlite}: argument-free discovery. */
     public Kloudlite() {
@@ -169,6 +174,26 @@ public class Kloudlite {
     /** Pipelines and their runs: {@code /v1/pipelines}. */
     public Pipelines pipelines() {
         return pipelines;
+    }
+
+    /** Storage-only sandboxes of files: {@code /v1/static-sandboxes}. */
+    public StaticSandboxes staticSandboxes() {
+        return staticSandboxes;
+    }
+
+    /** JavaScript runtimes that keep their state between cells: {@code /v1/code-boxes}. */
+    public CodeBoxes codeBoxes() {
+        return codeBoxes;
+    }
+
+    /** MCP servers that code boxes attach: {@code /v1/mcp-servers}. */
+    public McpServers mcpServers() {
+        return mcpServers;
+    }
+
+    /** Cloud browsers that keep their state: {@code /v1/browser-sandboxes}. */
+    public BrowserSandboxes browserSandboxes() {
+        return browserSandboxes;
     }
 
     /** The caller's own ceiling and what is against it. */
@@ -1179,6 +1204,473 @@ public class Kloudlite {
 
         public ReleaseService netgroup(String v) { netgroup = v; return this; }
         public ReleaseService service(String v) { service = v; return this; }
+    }
+
+    // ── agent tools ─────────────────────────────────────────────────────
+
+    /** {@code path} with more query pairs after any {@code ?owner=} that {@link #at} put there. */
+    static String withQuery(String path, String... kv) {
+        String q = query(kv);
+        return q.isEmpty() || !path.contains("?") ? path + q : path + "&" + q.substring(1);
+    }
+
+    /** {@code {"from": snapshot}}, the body of every agent-tool restore. */
+    static String fromBody(String snapshot) {
+        return obj("from", need(snapshot, "snapshot"));
+    }
+
+    /** {@code {"box", "snapshot"?}}, the {@code from} of a code-box or browser create; null when no box. */
+    static String fromOf(String box, String snapshot) {
+        return box == null ? null : new Json().str("box", box).str("snapshot", snapshot).toString();
+    }
+
+    /** A JSON object, or null when it has no field. */
+    static String nonEmpty(Json j) {
+        String s = j.toString();
+        return s.equals("{}") ? null : s;
+    }
+
+    /**
+     * Storage-only sandboxes of files, over {@code /v1/static-sandboxes}. A sandbox is named
+     * {@code "name"} (your own), {@code "team/name"} (a team's) or by its id.
+     */
+    public class StaticSandboxes {
+        /** 201 with the sandbox (its id); {@code fromSandbox} ("[owner/]name[@ref]") makes it a clone of that snapshot (202). */
+        public String create(CreateStaticSandbox p) throws IOException, InterruptedException {
+            String[] on = owned(need(p.sandbox, "sandbox"));
+            return api("POST", "/v1/static-sandboxes", new Json()
+                .str("name", on[1]).str("team", on[0])
+                .num("size_gb", need(p.sizeGb, "sizeGb"))
+                .str("description", p.description)
+                .raw("labels", p.labels == null ? null : stringMap(p.labels))
+                .str("from", p.fromSandbox)
+                .toString());
+        }
+
+        /** Your sandboxes (or {@code team}'s); {@code shared} adds those shared with you. */
+        public String list(String team, boolean shared) throws IOException, InterruptedException {
+            return api("GET", "/v1/static-sandboxes" + query("team", team, "shared", shared ? "1" : null), null);
+        }
+
+        public String get(String sandbox) throws IOException, InterruptedException {
+            return api("GET", path(sandbox, ""), null);
+        }
+
+        /** 202; its files and snapshots go with it. */
+        public String delete(String sandbox) throws IOException, InterruptedException {
+            return api("DELETE", path(sandbox, ""), null);
+        }
+
+        /** Grow while the quota has room; a shrink below the bytes it holds is a 409. */
+        public String resize(String sandbox, long sizeGb) throws IOException, InterruptedException {
+            return api("PUT", path(sandbox, "/size"), "{\"size_gb\":" + sizeGb + "}");
+        }
+
+        /** Share it with {@code team}, {@code mode} "read" (null) or "write"; again changes the mode. */
+        public String share(String sandbox, String team, String mode) throws IOException, InterruptedException {
+            return api("PUT", path(sandbox, "/shares"), obj("team", need(team, "team"), "mode", mode == null ? "read" : mode));
+        }
+
+        public String unshare(String sandbox, String team) throws IOException, InterruptedException {
+            return api("DELETE", path(sandbox, "/shares"), obj("team", need(team, "team")));
+        }
+
+        /** Its snapshots, newest first. */
+        public String snapshots(String sandbox) throws IOException, InterruptedException {
+            return api("GET", path(sandbox, "/snapshots"), null);
+        }
+
+        /** {@code message} and {@code tag} may be null. */
+        public String takeSnapshot(String sandbox, String message, String tag) throws IOException, InterruptedException {
+            return api("POST", path(sandbox, "/snapshots"), obj("message", message, "tag", tag));
+        }
+
+        /** Put {@code snapshot} (a version, a tag or a snapshot id) back in place (202). */
+        public String restore(String sandbox, String snapshot) throws IOException, InterruptedException {
+            return api("POST", path(sandbox, "/restore"), fromBody(snapshot));
+        }
+
+        /** A new sandbox {@code to} ("team/name" for a team's) from {@code snapshot}, else the newest (202). */
+        public String clone(CloneStaticSandbox p) throws IOException, InterruptedException {
+            String[] on = owned(need(p.to, "to"));
+            return api("POST", path(p.sandbox, "/clone"), new Json()
+                .str("to", on[1]).str("team", on[0]).str("from", p.snapshot).num("size_gb", p.sizeGb).toString());
+        }
+
+        private String path(String sandbox, String tail) {
+            return at("/v1/static-sandboxes/", need(sandbox, "sandbox"), tail);
+        }
+    }
+
+    public static final class CreateStaticSandbox {
+        private String sandbox, description, fromSandbox;
+        private Long sizeGb;
+        private Map<String, String> labels;
+
+        public CreateStaticSandbox sandbox(String v) { sandbox = v; return this; }
+        public CreateStaticSandbox sizeGb(long v) { sizeGb = v; return this; }
+        public CreateStaticSandbox description(String v) { description = v; return this; }
+        public CreateStaticSandbox labels(Map<String, String> v) { labels = v; return this; }
+        /** "[owner/]name[@ref]": a clone of that snapshot. */
+        public CreateStaticSandbox fromSandbox(String v) { fromSandbox = v; return this; }
+    }
+
+    public static final class CloneStaticSandbox {
+        private String sandbox, to, snapshot;
+        private Long sizeGb;
+
+        public CloneStaticSandbox sandbox(String v) { sandbox = v; return this; }
+        public CloneStaticSandbox to(String v) { to = v; return this; }
+        public CloneStaticSandbox snapshot(String v) { snapshot = v; return this; }
+        public CloneStaticSandbox sizeGb(long v) { sizeGb = v; return this; }
+    }
+
+    /**
+     * JavaScript runtimes whose saved names and files outlive each cell, over
+     * {@code /v1/code-boxes}. A box is named {@code "name"}, {@code "team/name"} or by its id.
+     */
+    public class CodeBoxes {
+        /** 201 with the box. {@code fromBox} (with {@code fromSnapshot}, else its newest) makes a clone. */
+        public String create(CreateCodeBox p) throws IOException, InterruptedException {
+            String[] on = owned(need(p.box, "box"));
+            List<String> mcp = new ArrayList<>();
+            if (p.mcp != null) for (McpAttachment a : p.mcp) mcp.add(a.json());
+            return api("POST", "/v1/code-boxes", new Json()
+                .str("name", on[1]).str("team", on[0])
+                .num("sizeGb", p.sizeGb)
+                .raw("limits", nonEmpty(new Json().num("memoryMb", p.memoryMb).num("cellTimeoutMs", p.cellTimeoutMs)))
+                .raw("from", fromOf(p.fromBox, p.fromSnapshot))
+                .raw("mcp", p.mcp == null ? null : "[" + String.join(",", mcp) + "]")
+                .bool("attachKode", p.attachKode)
+                .toString());
+        }
+
+        public String list(String team) throws IOException, InterruptedException {
+            return api("GET", "/v1/code-boxes" + query("team", team), null);
+        }
+
+        public String get(String box) throws IOException, InterruptedException {
+            return api("GET", path(box, ""), null);
+        }
+
+        /** 202; its saved state and snapshots go with it. */
+        public String delete(String box) throws IOException, InterruptedException {
+            return api("DELETE", path(box, ""), null);
+        }
+
+        public String resize(String box, long sizeGb) throws IOException, InterruptedException {
+            return api("PUT", path(box, "/size"), "{\"sizeGb\":" + sizeGb + "}");
+        }
+
+        /**
+         * Run one cell: a door from {@code POST /door}, then {@code POST {url}/cells}. A retry with
+         * the same {@code requestId} (a fresh one when unset) answers the first run's answer.
+         */
+        public String run(RunCell p) throws IOException, InterruptedException {
+            String door = api("POST", path(p.box, "/door"), null);
+            Ide ide = new Ide(new IdeOptions().url(field(door, "url")).token(field(door, "token")));
+            return ide.send("POST", "/cells", new Json()
+                .str("code", need(p.code, "code"))
+                .num("timeoutMs", p.timeoutMs)
+                .str("requestId", p.requestId == null ? UUID.randomUUID().toString() : p.requestId)
+                .toString());
+        }
+
+        /** Replace the box's MCP attachments. */
+        public String setMcp(String box, McpAttachment... attachments) throws IOException, InterruptedException {
+            List<String> xs = new ArrayList<>();
+            for (McpAttachment a : attachments) xs.add(a.json());
+            return api("PUT", path(box, "/mcp"), "[" + String.join(",", xs) + "]");
+        }
+
+        /** Change one attachment's var overrides or tools; each non-null replaces. */
+        public String updateMcp(String box, String alias, Map<String, String> vars, List<String> tools)
+                throws IOException, InterruptedException {
+            return api("PATCH", path(box, "/mcp/" + seg(need(alias, "alias"))), new Json()
+                .raw("vars", vars == null ? null : stringMap(vars))
+                .raw("tools", tools == null ? null : strings(tools)).toString());
+        }
+
+        public String detachMcp(String box, String alias) throws IOException, InterruptedException {
+            return api("DELETE", path(box, "/mcp/" + seg(need(alias, "alias"))), null);
+        }
+
+        /** Check one attachment with its effective vars. */
+        public String checkMcp(String box, String alias) throws IOException, InterruptedException {
+            return api("POST", path(box, "/mcp/" + seg(need(alias, "alias")) + "/check"), null);
+        }
+
+        /** The saved names with kind and size; with a non-null {@code name}, that one's value. */
+        public String state(String box, String name) throws IOException, InterruptedException {
+            return api("GET", withQuery(path(box, "/state"), "name", name), null);
+        }
+
+        /** The ledger entries after cell {@code since} (null is 0). */
+        public String ledger(String box, Long since) throws IOException, InterruptedException {
+            return api("GET", withQuery(path(box, "/ledger"), "since", since == null ? null : since.toString()), null);
+        }
+
+        public String checkpoint(String box) throws IOException, InterruptedException {
+            return api("POST", path(box, "/checkpoint"), null);
+        }
+
+        public String snapshots(String box) throws IOException, InterruptedException {
+            return api("GET", path(box, "/snapshots"), null);
+        }
+
+        /** {@code message} and {@code tag} may be null. */
+        public String takeSnapshot(String box, String message, String tag) throws IOException, InterruptedException {
+            return api("POST", path(box, "/snapshots"), obj("message", message, "tag", tag));
+        }
+
+        /** {@code snapshot} is a version, a tag or a snapshot id. */
+        public String restore(String box, String snapshot) throws IOException, InterruptedException {
+            return api("POST", path(box, "/restore"), fromBody(snapshot));
+        }
+
+        private String path(String box, String tail) {
+            return at("/v1/code-boxes/", need(box, "box"), tail);
+        }
+    }
+
+    public static final class CreateCodeBox {
+        private String box, fromBox, fromSnapshot;
+        private Long sizeGb, memoryMb, cellTimeoutMs;
+        private List<McpAttachment> mcp;
+        private Boolean attachKode;
+
+        public CreateCodeBox box(String v) { box = v; return this; }
+        public CreateCodeBox sizeGb(long v) { sizeGb = v; return this; }
+        public CreateCodeBox memoryMb(long v) { memoryMb = v; return this; }
+        public CreateCodeBox cellTimeoutMs(long v) { cellTimeoutMs = v; return this; }
+        public CreateCodeBox fromBox(String v) { fromBox = v; return this; }
+        public CreateCodeBox fromSnapshot(String v) { fromSnapshot = v; return this; }
+        public CreateCodeBox mcp(McpAttachment... v) { mcp = Arrays.asList(v); return this; }
+        /** Unset attaches Kode's own tools as "kode". */
+        public CreateCodeBox attachKode(boolean v) { attachKode = v; return this; }
+    }
+
+    public static final class RunCell {
+        private String box, code, requestId;
+        private Long timeoutMs;
+
+        public RunCell box(String v) { box = v; return this; }
+        public RunCell code(String v) { code = v; return this; }
+        public RunCell timeoutMs(long v) { timeoutMs = v; return this; }
+        public RunCell requestId(String v) { requestId = v; return this; }
+    }
+
+    /** An MCP server (by id) attached to a code box under {@code as} (default the server's name). */
+    public static final class McpAttachment {
+        private String server, as;
+        private Map<String, String> vars;
+        private List<String> tools;
+
+        public McpAttachment server(String v) { server = v; return this; }
+        public McpAttachment as(String v) { as = v; return this; }
+        public McpAttachment vars(Map<String, String> v) { vars = v; return this; }
+        public McpAttachment tools(String... v) { tools = Arrays.asList(v); return this; }
+
+        String json() {
+            return new Json().str("server", need(server, "server")).str("as", as)
+                .raw("vars", vars == null ? null : stringMap(vars))
+                .raw("tools", tools == null ? null : strings(tools)).toString();
+        }
+    }
+
+    /**
+     * MCP servers that code boxes attach, over {@code /v1/mcp-servers}. A server is named
+     * {@code "name"}, {@code "team/name"} or by its id.
+     */
+    public class McpServers {
+        /** 201 {@code {id, status}}; the first check runs before the answer. */
+        public String create(McpServer p) throws IOException, InterruptedException {
+            String[] on = owned(need(p.server, "server"));
+            need(p.url, "url");
+            return api("POST", "/v1/mcp-servers", p.json(new Json().str("name", on[1]).str("team", on[0])));
+        }
+
+        /** Your servers (or {@code team}'s) and the built-in "kode". */
+        public String list(String team) throws IOException, InterruptedException {
+            return api("GET", "/v1/mcp-servers" + query("team", team), null);
+        }
+
+        public String get(String server) throws IOException, InterruptedException {
+            return api("GET", path(server, ""), null);
+        }
+
+        /** Change the set fields, then re-check. */
+        public String update(McpServer p) throws IOException, InterruptedException {
+            return api("PATCH", path(p.server, ""), p.json(new Json()));
+        }
+
+        /** 204, or 409 IN_USE naming the boxes that attach it. */
+        public String delete(String server) throws IOException, InterruptedException {
+            return api("DELETE", path(server, ""), null);
+        }
+
+        /** Check it now with the defaults. */
+        public String check(String server) throws IOException, InterruptedException {
+            return api("POST", path(server, "/check"), null);
+        }
+
+        /** Its tools with input schemas, fetched live; a non-null {@code via} ("box/alias") uses that attachment's vars. */
+        public String tools(String server, String via) throws IOException, InterruptedException {
+            return api("GET", withQuery(path(server, "/tools"), "via", via), null);
+        }
+
+        private String path(String server, String tail) {
+            return at("/v1/mcp-servers/", need(server, "server"), tail);
+        }
+    }
+
+    /** The fields of an MCP server create or update; unset ones are left out. */
+    public static final class McpServer {
+        private String server, url, description, protocolVersion;
+        private Map<String, String> headers;
+        private List<McpVar> vars;
+        private List<String> tools;
+
+        public McpServer server(String v) { server = v; return this; }
+        public McpServer url(String v) { url = v; return this; }
+        public McpServer description(String v) { description = v; return this; }
+        public McpServer headers(Map<String, String> v) { headers = v; return this; }
+        public McpServer vars(McpVar... v) { vars = Arrays.asList(v); return this; }
+        public McpServer tools(String... v) { tools = Arrays.asList(v); return this; }
+        public McpServer protocolVersion(String v) { protocolVersion = v; return this; }
+
+        String json(Json j) {
+            List<String> vs = new ArrayList<>();
+            if (vars != null) for (McpVar v : vars) vs.add(v.json());
+            return j.str("url", url).str("description", description)
+                .raw("headers", headers == null ? null : stringMap(headers))
+                .raw("vars", vars == null ? null : "[" + String.join(",", vs) + "]")
+                .raw("tools", tools == null ? null : strings(tools))
+                .str("protocolVersion", protocolVersion).toString();
+        }
+    }
+
+    /** A variable of an MCP server; {@code ${NAME}} in its url or headers is filled from it. */
+    public static final class McpVar {
+        private String name, defaultValue, description;
+        private Boolean secret;
+
+        public McpVar name(String v) { name = v; return this; }
+        public McpVar defaultValue(String v) { defaultValue = v; return this; }
+        public McpVar secret(boolean v) { secret = v; return this; }
+        public McpVar description(String v) { description = v; return this; }
+
+        String json() {
+            return new Json().str("name", need(name, "name")).str("default", defaultValue)
+                .bool("secret", secret).str("description", description).toString();
+        }
+    }
+
+    /**
+     * Cloud Chromium browsers that keep cookies, storage, tabs and downloads, over
+     * {@code /v1/browser-sandboxes}. A sandbox is named {@code "name"}, {@code "team/name"} or by its id.
+     */
+    public class BrowserSandboxes {
+        /** 201; it starts running unless {@code running(false)}. */
+        public String create(CreateBrowserSandbox p) throws IOException, InterruptedException {
+            String[] on = owned(need(p.sandbox, "sandbox"));
+            return api("POST", "/v1/browser-sandboxes", new Json()
+                .str("name", on[1]).str("team", on[0])
+                .num("sizeGb", need(p.sizeGb, "sizeGb"))
+                .str("locale", p.locale).str("timezone", p.timezone)
+                .raw("viewport", p.width == null ? null : "{\"width\":" + p.width + ",\"height\":" + p.height + "}")
+                .raw("limits", nonEmpty(new Json().num("tabs", p.tabs).num("memoryMb", p.memoryMb)))
+                .bool("running", p.running)
+                .num("idleStopMinutes", p.idleStopMinutes)
+                .raw("from", fromOf(p.fromBox, p.fromSnapshot))
+                .toString());
+        }
+
+        public String list(String team) throws IOException, InterruptedException {
+            return api("GET", "/v1/browser-sandboxes" + query("team", team), null);
+        }
+
+        public String get(String sandbox) throws IOException, InterruptedException {
+            return api("GET", path(sandbox, ""), null);
+        }
+
+        /** 202; its state, downloads and snapshots go with it. */
+        public String delete(String sandbox) throws IOException, InterruptedException {
+            return api("DELETE", path(sandbox, ""), null);
+        }
+
+        public String resize(String sandbox, long sizeGb) throws IOException, InterruptedException {
+            return api("PUT", path(sandbox, "/size"), "{\"sizeGb\":" + sizeGb + "}");
+        }
+
+        /** Minutes unused before a running browser stops itself (0..=1440, 0 never); from the next start. */
+        public String setIdle(String sandbox, long minutes) throws IOException, InterruptedException {
+            return api("PATCH", path(sandbox, ""), "{\"idleStopMinutes\":" + minutes + "}");
+        }
+
+        /** 409 RUNNING_LIMIT past 3 running; 503 NO_CAPACITY means try again. */
+        public String start(String sandbox) throws IOException, InterruptedException {
+            return api("POST", path(sandbox, "/start"), null);
+        }
+
+        /** Saves the state and closes the browser. */
+        public String stop(String sandbox) throws IOException, InterruptedException {
+            return api("POST", path(sandbox, "/stop"), null);
+        }
+
+        /**
+         * One action of the browser tool; {@code argsJson} is a JSON object of its own arguments
+         * (e.g. {@code {"url": "https://example.com"}} for "navigate"), or null.
+         */
+        public String act(String sandbox, String action, String argsJson) throws IOException, InterruptedException {
+            String inner = argsJson == null ? "" : argsJson.trim();
+            inner = inner.isEmpty() ? "" : inner.substring(1, inner.length() - 1).trim();
+            return api("POST", path(sandbox, "/actions"),
+                "{\"action\":" + quote(need(action, "action")) + (inner.isEmpty() ? "" : "," + inner) + "}");
+        }
+
+        /** "take": a person takes control from the agent; "release" hands it back. */
+        public String control(String sandbox, String action) throws IOException, InterruptedException {
+            return api("POST", path(sandbox, "/control"), obj("action", need(action, "action")));
+        }
+
+        public String snapshots(String sandbox) throws IOException, InterruptedException {
+            return api("GET", path(sandbox, "/snapshots"), null);
+        }
+
+        /** {@code message} and {@code tag} may be null. */
+        public String takeSnapshot(String sandbox, String message, String tag) throws IOException, InterruptedException {
+            return api("POST", path(sandbox, "/snapshots"), obj("message", message, "tag", tag));
+        }
+
+        /** {@code snapshot} is a version, a tag or a snapshot id. */
+        public String restore(String sandbox, String snapshot) throws IOException, InterruptedException {
+            return api("POST", path(sandbox, "/restore"), fromBody(snapshot));
+        }
+
+        private String path(String sandbox, String tail) {
+            return at("/v1/browser-sandboxes/", need(sandbox, "sandbox"), tail);
+        }
+    }
+
+    public static final class CreateBrowserSandbox {
+        private String sandbox, locale, timezone, fromBox, fromSnapshot;
+        private Long sizeGb, width, height, tabs, memoryMb, idleStopMinutes;
+        private Boolean running;
+
+        public CreateBrowserSandbox sandbox(String v) { sandbox = v; return this; }
+        public CreateBrowserSandbox sizeGb(long v) { sizeGb = v; return this; }
+        public CreateBrowserSandbox locale(String v) { locale = v; return this; }
+        public CreateBrowserSandbox timezone(String v) { timezone = v; return this; }
+        public CreateBrowserSandbox viewport(long w, long h) { width = w; height = h; return this; }
+        public CreateBrowserSandbox tabs(long v) { tabs = v; return this; }
+        public CreateBrowserSandbox memoryMb(long v) { memoryMb = v; return this; }
+        public CreateBrowserSandbox running(boolean v) { running = v; return this; }
+        /** 0..=1440, 0 never; unset is 30. */
+        public CreateBrowserSandbox idleStopMinutes(long v) { idleStopMinutes = v; return this; }
+        /** A copy of a snapshot of this sandbox ({@code fromSnapshot}, else its newest). */
+        public CreateBrowserSandbox fromBox(String v) { fromBox = v; return this; }
+        public CreateBrowserSandbox fromSnapshot(String v) { fromSnapshot = v; return this; }
     }
 
     /**

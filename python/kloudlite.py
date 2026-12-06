@@ -34,10 +34,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 __all__ = ["Kloudlite", "ApiError", "CapsuleTerminated"]
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 USER_AGENT = f"kloudlite-sdk-python/{VERSION}"
 NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
 
@@ -88,6 +89,10 @@ class Kloudlite:
         self.connectors = Connectors(self)
         self.capsules = Capsules(self)
         self.pipelines = Pipelines(self)
+        self.static_sandboxes = StaticSandboxes(self)
+        self.code_boxes = CodeBoxes(self)
+        self.mcp_servers = McpServers(self)
+        self.browser_sandboxes = BrowserSandboxes(self)
 
     def quota(self, *, owner: str | None = None):
         """The ceiling and what is against it; ``owner`` defaults to the caller's own."""
@@ -684,6 +689,275 @@ class Volumes:
     @staticmethod
     def _named(owner: str, name: str, tail: str = "") -> str:
         return f"/v1/volumes/{_seg(owner)}/{_seg(name)}{tail}"
+
+
+class StaticSandboxes:
+    """Storage-only sandboxes of files, over ``/v1/static-sandboxes``. A sandbox is named
+    ``"name"`` (your own), ``"team/name"`` (a team's) or by its id."""
+
+    def __init__(self, client: Kloudlite):
+        self._c = client
+
+    def create(self, *, sandbox: str, size_gb: int, description: str | None = None,
+               labels: dict | None = None, from_sandbox: str | None = None):
+        """201 with the sandbox (its ``id``); ``from_sandbox`` (``[owner/]name[@ref]``) makes it a
+        clone of that snapshot (202)."""
+        team, name = _owned(sandbox)
+        return self._c.request("POST", "/v1/static-sandboxes", body=_drop({
+            "name": name, "team": team, "size_gb": size_gb, "description": description,
+            "labels": labels, "from": from_sandbox}))
+
+    def list(self, *, team: str | None = None, shared: bool = False):
+        """Your sandboxes (or ``team``'s); ``shared`` adds those shared with you."""
+        return self._c.request("GET", "/v1/static-sandboxes",
+                               query={"team": team, "shared": "1" if shared else None})
+
+    def get(self, *, sandbox: str):
+        return self._at("GET", sandbox)
+
+    def delete(self, *, sandbox: str):
+        """202; its files and snapshots go with it."""
+        return self._at("DELETE", sandbox)
+
+    def resize(self, *, sandbox: str, size_gb: int):
+        """Grow while the quota has room; a shrink below the bytes it holds is a 409."""
+        return self._at("PUT", sandbox, "/size", body={"size_gb": size_gb})
+
+    def share(self, *, sandbox: str, team: str, mode: str = "read"):
+        """Share it with ``team``, ``mode`` ``"read"`` or ``"write"``; again changes the mode."""
+        return self._at("PUT", sandbox, "/shares", body={"team": team, "mode": mode})
+
+    def unshare(self, *, sandbox: str, team: str):
+        return self._at("DELETE", sandbox, "/shares", body={"team": team})
+
+    def snapshots(self, *, sandbox: str):
+        """Its snapshots, newest first."""
+        return self._at("GET", sandbox, "/snapshots")
+
+    def take_snapshot(self, *, sandbox: str, message: str | None = None, tag: str | None = None):
+        return self._at("POST", sandbox, "/snapshots", body=_drop({"message": message, "tag": tag}))
+
+    def restore(self, *, sandbox: str, snapshot: str):
+        """Put ``snapshot`` (a version, a tag or a snapshot id) back in place (202)."""
+        return self._at("POST", sandbox, "/restore", body={"from": snapshot})
+
+    def clone(self, *, sandbox: str, to: str, snapshot: str | None = None,
+              size_gb: int | None = None):
+        """A new sandbox ``to`` (``"team/name"`` for a team's) from ``snapshot``, else the newest (202)."""
+        team, name = _owned(to)
+        return self._at("POST", sandbox, "/clone", body=_drop({
+            "to": name, "team": team, "from": snapshot, "size_gb": size_gb}))
+
+    def _at(self, method: str, sandbox: str, tail: str = "", body=None):
+        team, name = _owned(sandbox)
+        return self._c.request(method, f"/v1/static-sandboxes/{_seg(name)}{tail}", body=body,
+                               query={"owner": team})
+
+
+class CodeBoxes:
+    """JavaScript runtimes whose saved names and files outlive each cell, over ``/v1/code-boxes``.
+    A box is named ``"name"``, ``"team/name"`` or by its id (``cb-…``). An MCP attachment is
+    ``{"server": id, "as": alias, "vars": {...}, "tools": [...]}``, all but ``server`` optional."""
+
+    def __init__(self, client: Kloudlite):
+        self._c = client
+
+    def create(self, *, box: str, size_gb: int | None = None, memory_mb: int | None = None,
+               cell_timeout_ms: int | None = None, from_box: str | None = None,
+               from_snapshot: str | None = None, mcp: list | None = None,
+               attach_kode: bool | None = None):
+        """201 with the box. ``from_box`` (with ``from_snapshot``, else its newest) makes a clone;
+        ``attach_kode`` (server default true) attaches Kode's own tools as ``kode``."""
+        team, name = _owned(box)
+        limits = _drop({"memoryMb": memory_mb, "cellTimeoutMs": cell_timeout_ms})
+        return self._c.request("POST", "/v1/code-boxes", body=_drop({
+            "name": name, "team": team, "sizeGb": size_gb, "limits": limits or None,
+            "from": _drop({"box": from_box, "snapshot": from_snapshot}) if from_box else None,
+            "mcp": mcp, "attachKode": attach_kode}))
+
+    def list(self, *, team: str | None = None):
+        return self._c.request("GET", "/v1/code-boxes", query={"team": team})
+
+    def get(self, *, box: str):
+        return self._at("GET", box)
+
+    def delete(self, *, box: str):
+        """202; its saved state and snapshots go with it."""
+        return self._at("DELETE", box)
+
+    def resize(self, *, box: str, size_gb: int):
+        return self._at("PUT", box, "/size", body={"sizeGb": size_gb})
+
+    def run(self, *, box: str, code: str, timeout_ms: int | None = None,
+            request_id: str | None = None):
+        """Run one cell: a door from ``POST /door``, then ``POST {url}/cells``. A retry with the
+        same ``request_id`` (a fresh one by default) answers the first run's answer."""
+        door = self._at("POST", box, "/door")
+        return Ide(url=door["url"], token=door["token"])._http("POST", "/cells", _drop({
+            "code": code, "timeoutMs": timeout_ms, "requestId": request_id or str(uuid.uuid4())}))
+
+    def set_mcp(self, *, box: str, attachments: list):
+        """Replace the box's MCP attachments with ``attachments``."""
+        return self._at("PUT", box, "/mcp", body=attachments)
+
+    def update_mcp(self, *, box: str, alias: str, vars: dict | None = None, tools: list | None = None):
+        """Change one attachment's var overrides or tools; each given replaces."""
+        return self._at("PATCH", box, f"/mcp/{_seg(alias)}", body=_drop({"vars": vars, "tools": tools}))
+
+    def detach_mcp(self, *, box: str, alias: str):
+        return self._at("DELETE", box, f"/mcp/{_seg(alias)}")
+
+    def check_mcp(self, *, box: str, alias: str):
+        """Check one attachment with its effective vars."""
+        return self._at("POST", box, f"/mcp/{_seg(alias)}/check")
+
+    def state(self, *, box: str, name: str | None = None):
+        """The saved names with kind and size; with ``name``, that one's value."""
+        return self._at("GET", box, "/state", query={"name": name})
+
+    def ledger(self, *, box: str, since: int | None = None):
+        """The ledger entries after cell ``since`` (default 0)."""
+        return self._at("GET", box, "/ledger", query={"since": since})
+
+    def checkpoint(self, *, box: str):
+        return self._at("POST", box, "/checkpoint")
+
+    def snapshots(self, *, box: str):
+        return self._at("GET", box, "/snapshots")
+
+    def take_snapshot(self, *, box: str, message: str | None = None, tag: str | None = None):
+        return self._at("POST", box, "/snapshots", body=_drop({"message": message, "tag": tag}))
+
+    def restore(self, *, box: str, snapshot: str):
+        """``snapshot`` is a version, a tag or a snapshot id."""
+        return self._at("POST", box, "/restore", body={"from": snapshot})
+
+    def _at(self, method: str, box: str, tail: str = "", body=None, query: dict | None = None):
+        team, name = _owned(box)
+        return self._c.request(method, f"/v1/code-boxes/{_seg(name)}{tail}", body=body,
+                               query={"owner": team, **(query or {})})
+
+
+class McpServers:
+    """MCP servers that code boxes attach, over ``/v1/mcp-servers``. A server is named
+    ``"name"``, ``"team/name"`` or by its id. A var is ``{"name", "default"?, "secret"?,
+    "description"?}``; ``${NAME}`` in ``url`` or ``headers`` is filled from it."""
+
+    def __init__(self, client: Kloudlite):
+        self._c = client
+
+    def create(self, *, server: str, url: str, description: str | None = None,
+               headers: dict | None = None, vars: list | None = None, tools: list | None = None,
+               protocol_version: str | None = None):
+        """201 ``{id, status}``; the first check runs before the answer."""
+        team, name = _owned(server)
+        return self._c.request("POST", "/v1/mcp-servers", body=_drop({
+            "name": name, "team": team, "url": url, "description": description,
+            "headers": headers, "vars": vars, "tools": tools, "protocolVersion": protocol_version}))
+
+    def list(self, *, team: str | None = None):
+        """Your servers (or ``team``'s) and the built-in ``kode``."""
+        return self._c.request("GET", "/v1/mcp-servers", query={"team": team})
+
+    def get(self, *, server: str):
+        return self._at("GET", server)
+
+    def update(self, *, server: str, url: str | None = None, description: str | None = None,
+               headers: dict | None = None, vars: list | None = None, tools: list | None = None,
+               protocol_version: str | None = None):
+        """Change the given fields, then re-check."""
+        return self._at("PATCH", server, body=_drop({
+            "url": url, "description": description, "headers": headers, "vars": vars,
+            "tools": tools, "protocolVersion": protocol_version}))
+
+    def delete(self, *, server: str):
+        """204, or 409 ``IN_USE`` naming the boxes that attach it."""
+        return self._at("DELETE", server)
+
+    def check(self, *, server: str):
+        """Check it now with the defaults."""
+        return self._at("POST", server, "/check")
+
+    def tools(self, *, server: str, via: str | None = None):
+        """Its tools with input schemas, fetched live; ``via`` (``box/alias``) uses that attachment's vars."""
+        return self._at("GET", server, "/tools", query={"via": via})
+
+    def _at(self, method: str, server: str, tail: str = "", body=None, query: dict | None = None):
+        team, name = _owned(server)
+        return self._c.request(method, f"/v1/mcp-servers/{_seg(name)}{tail}", body=body,
+                               query={"owner": team, **(query or {})})
+
+
+class BrowserSandboxes:
+    """Cloud Chromium browsers that keep cookies, storage, tabs and downloads, over
+    ``/v1/browser-sandboxes``. A sandbox is named ``"name"``, ``"team/name"`` or by its id."""
+
+    def __init__(self, client: Kloudlite):
+        self._c = client
+
+    def create(self, *, sandbox: str, size_gb: int, locale: str | None = None,
+               timezone: str | None = None, viewport: dict | None = None, tabs: int | None = None,
+               memory_mb: int | None = None, running: bool | None = None,
+               idle_stop_minutes: int | None = None, from_box: str | None = None,
+               from_snapshot: str | None = None):
+        """201; it starts running unless ``running`` is false. ``viewport`` is ``{"width", "height"}``;
+        ``from_box`` (a sandbox, with ``from_snapshot``) starts it as a copy of a snapshot."""
+        team, name = _owned(sandbox)
+        limits = _drop({"tabs": tabs, "memoryMb": memory_mb})
+        return self._c.request("POST", "/v1/browser-sandboxes", body=_drop({
+            "name": name, "team": team, "sizeGb": size_gb, "locale": locale, "timezone": timezone,
+            "viewport": viewport, "limits": limits or None, "running": running,
+            "idleStopMinutes": idle_stop_minutes,
+            "from": _drop({"box": from_box, "snapshot": from_snapshot}) if from_box else None}))
+
+    def list(self, *, team: str | None = None):
+        return self._c.request("GET", "/v1/browser-sandboxes", query={"team": team})
+
+    def get(self, *, sandbox: str):
+        return self._at("GET", sandbox)
+
+    def delete(self, *, sandbox: str):
+        """202; its state, downloads and snapshots go with it."""
+        return self._at("DELETE", sandbox)
+
+    def resize(self, *, sandbox: str, size_gb: int):
+        return self._at("PUT", sandbox, "/size", body={"sizeGb": size_gb})
+
+    def set_idle(self, *, sandbox: str, minutes: int):
+        """Minutes unused before a running browser stops itself (0..=1440, 0 never); from the next start."""
+        return self._at("PATCH", sandbox, body={"idleStopMinutes": minutes})
+
+    def start(self, *, sandbox: str):
+        """409 ``RUNNING_LIMIT`` past 3 running; 503 ``NO_CAPACITY`` means try again."""
+        return self._at("POST", sandbox, "/start")
+
+    def stop(self, *, sandbox: str):
+        """Saves the state and closes the browser."""
+        return self._at("POST", sandbox, "/stop")
+
+    def act(self, *, sandbox: str, action: str, **args):
+        """One action of the ``browser`` tool, e.g. ``act(sandbox=s, action="navigate", url=u)``;
+        every other keyword is that action's own argument."""
+        return self._at("POST", sandbox, "/actions", body=_drop({"action": action, **args}))
+
+    def control(self, *, sandbox: str, action: str):
+        """``"take"``: a person takes control from the agent; ``"release"`` hands it back."""
+        return self._at("POST", sandbox, "/control", body={"action": action})
+
+    def snapshots(self, *, sandbox: str):
+        return self._at("GET", sandbox, "/snapshots")
+
+    def take_snapshot(self, *, sandbox: str, message: str | None = None, tag: str | None = None):
+        return self._at("POST", sandbox, "/snapshots", body=_drop({"message": message, "tag": tag}))
+
+    def restore(self, *, sandbox: str, snapshot: str):
+        """``snapshot`` is a version, a tag or a snapshot id."""
+        return self._at("POST", sandbox, "/restore", body={"from": snapshot})
+
+    def _at(self, method: str, sandbox: str, tail: str = "", body=None):
+        team, name = _owned(sandbox)
+        return self._c.request(method, f"/v1/browser-sandboxes/{_seg(name)}{tail}", body=body,
+                               query={"owner": team})
 
 
 class CapsuleTerminated(ApiError):

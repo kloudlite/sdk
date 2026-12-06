@@ -36,7 +36,7 @@ import (
 	"time"
 )
 
-const Version = "0.5.0"
+const Version = "0.6.0"
 
 // NoLogin is the error of a client with no token.
 const NoLogin = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
@@ -66,6 +66,11 @@ type Client struct {
 	Connectors   *Connectors
 	Capsules     *Capsules
 	Pipelines    *Pipelines
+
+	StaticSandboxes  *StaticSandboxes
+	CodeBoxes        *CodeBoxes
+	MCPServers       *MCPServers
+	BrowserSandboxes *BrowserSandboxes
 
 	baseURL string
 	token   string
@@ -133,6 +138,10 @@ func New(opts Options) *Client {
 	c.Connectors = &Connectors{c}
 	c.Capsules = &Capsules{c}
 	c.Pipelines = &Pipelines{c}
+	c.StaticSandboxes = &StaticSandboxes{c}
+	c.CodeBoxes = &CodeBoxes{c}
+	c.MCPServers = &MCPServers{c}
+	c.BrowserSandboxes = &BrowserSandboxes{c}
 	return c
 }
 
@@ -1027,11 +1036,18 @@ func (e *Environments) at(method, environment, tail string, body, out any) error
 // named is the one shape every "name" / "team/name" resource travels in: the
 // name as a path segment, the team as ?owner=, folded back by the server.
 func (c *Client) named(method, prefix, s, tail string, body, out any) error {
+	return c.namedQuery(method, prefix, s, tail, nil, body, out)
+}
+
+// namedQuery is named with more query parameters next to the owner.
+func (c *Client) namedQuery(method, prefix, s, tail string, q url.Values, body, out any) error {
 	owner, name, err := owned(s)
 	if err != nil {
 		return err
 	}
-	q := url.Values{}
+	if q == nil {
+		q = url.Values{}
+	}
 	if owner != "" {
 		q.Set("owner", owner)
 	}

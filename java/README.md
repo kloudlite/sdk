@@ -4,7 +4,7 @@
 <dependency>
   <groupId>io.kloudlite</groupId>
   <artifactId>kloudlite-sdk</artifactId>
-  <version>0.5.0</version>
+  <version>0.6.0</version>
 </dependency>
 ```
 
