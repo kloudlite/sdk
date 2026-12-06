@@ -36,7 +36,7 @@ import (
 	"time"
 )
 
-const Version = "0.6.0"
+const Version = "0.7.0"
 
 // NoLogin is the error of a client with no token.
 const NoLogin = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"

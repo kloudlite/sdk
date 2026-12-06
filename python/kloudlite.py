@@ -38,7 +38,7 @@ import uuid
 
 __all__ = ["Kloudlite", "ApiError", "CapsuleTerminated"]
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 USER_AGENT = f"kloudlite-sdk-python/{VERSION}"
 NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
 

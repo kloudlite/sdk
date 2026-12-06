@@ -26,7 +26,7 @@ require "timeout"
 require "uri"
 
 module Kloudlite
-  VERSION = "0.6.0"
+  VERSION = "0.7.0"
   USER_AGENT = "kloudlite-sdk-ruby/#{VERSION}".freeze
   NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
 
