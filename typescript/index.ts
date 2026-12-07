@@ -1578,12 +1578,14 @@ export interface ExportResult extends ActResult {
 export type FormaView = "quad" | "front" | "back" | "right" | "left" | "top" | "iso";
 
 /**
- * Messages the embedded viewer (`embedUrl`) posts to its parent page: `ready` once it shows the box, then one `event` per
- * action the box runs.
+ * Messages the embedded viewer (`embedUrl`) posts to its parent page: `ready` once it shows the box, one `event` per
+ * action the box runs, one `render` per new frame on screen, and `pick` when someone clicks a part in the 3D tab.
  */
 export type ToolBoxEmbedMessage =
-  | { type: "kode:toolbox:ready" }
-  | { type: "kode:toolbox:event"; seq: number; action: string; ok: boolean; summary: string };
+  | { type: "kode:toolbox:ready"; kind: string; mode: "view" | "control"; who: string; views: string[] }
+  | { type: "kode:toolbox:event"; seq: number; action: string; actor: string; ok: boolean; code?: string; summary: string }
+  | { type: "kode:toolbox:render"; seq: number; view: string; size: number }
+  | { type: "kode:toolbox:pick"; name: string };
 
 /** The most one `read` answers (the guest's `ACTION_OUTPUT_INLINE_MAX`); `download` reads in chunks of it. */
 export const TOOLBOX_READ_MAX = 1024 * 1024;
