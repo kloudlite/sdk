@@ -1,0 +1,169 @@
+// Run: javac -d OUT Kloudlite.java KloudliteTest.java && java -cp OUT io.kloudlite.KloudliteTest
+// A fake api and box door on 127.0.0.1; any failed check throws. Not part of the published jar (pom.xml compiles Kloudlite.java only).
+package io.kloudlite;
+
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
+
+public class KloudliteTest {
+    /** One request the fake saw. */
+    record Seen(String path, String auth, String raw) {
+        Map<String, Object> body() throws Exception {
+            return raw.isEmpty() ? Map.of() : Kloudlite.JsonReader.parsed(raw);
+        }
+    }
+
+    /** A handler answers {status, json}. */
+    static final class Fake implements AutoCloseable {
+        final HttpServer server;
+        final List<Seen> seen = new ArrayList<>();
+        final Kloudlite kl;
+        final String base;
+
+        Fake(Function<Seen, String[]> handler) throws IOException {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            base = "http://127.0.0.1:" + server.getAddress().getPort();
+            server.createContext("/", ex -> {
+                String raw = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                Seen s = new Seen(ex.getRequestURI().toString(), ex.getRequestHeaders().getFirst("Authorization"), raw);
+                seen.add(s);
+                String[] out = handler.apply(s);
+                byte[] b = out[1].getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().add("Content-Type", "application/json");
+                ex.sendResponseHeaders(Integer.parseInt(out[0]), b.length == 0 ? -1 : b.length);
+                if (b.length > 0) ex.getResponseBody().write(b);
+                ex.close();
+            });
+            server.start();
+            kl = new Kloudlite(new Kloudlite.Options().baseUrl(base).token("t0"));
+        }
+
+        public void close() {
+            server.stop(0);
+        }
+    }
+
+    static String[] ok(String json) { return new String[] {"200", json}; }
+
+    static void eq(Object want, Object got) {
+        if (!want.equals(got)) throw new AssertionError("want " + want + ", got " + got);
+    }
+
+    static Map<String, Object> json(String s) throws Exception {
+        return Kloudlite.JsonReader.parsed(s);
+    }
+
+    static void actOpensAControlDoorThenPostsToActPath() throws Exception {
+        String[] base = {""};
+        try (Fake f = new Fake(s -> {
+            if (s.path().equals("/v1/tool-boxes/cad/door?owner=acme")) return ok("{\"url\":\"" + base[0] + "/toolbox/tb-1\",\"token\":\"door\",\"mode\":\"control\"}");
+            if (s.path().equals("/toolbox/tb-1/act/eval")) return ok("{\"text\":\"ok\",\"images\":[{\"path\":\"a.png\",\"bytes\":3,\"png\":\"AAAA\"}]}");
+            return new String[] {"404", "{\"error\":\"no\"}"};
+        })) {
+            base[0] = f.base;
+            String r = f.kl.toolBoxes().eval(new Kloudlite.EvalForma().box("acme/cad").code("cube(1)").out("a.png"));
+            eq(true, r.contains("\"png\":\"AAAA\""));
+            eq(Map.of("mode", "control"), f.seen.get(0).body());
+            eq("Bearer door", f.seen.get(1).auth());
+            eq(Map.of("code", "cube(1)", "out", List.of("a.png")), f.seen.get(1).body());
+        }
+    }
+
+    static void exportAnswersPathsAndDownloadReadsInChunks() throws Exception {
+        String[] base = {""};
+        String big = "x".repeat(1024 * 1024);
+        try (Fake f = new Fake(s -> {
+            if (s.path().endsWith("/door")) return ok("{\"url\":\"" + base[0] + "/tb\",\"token\":\"d\",\"mode\":\"view\"}");
+            if (s.path().equals("/tb/act/export")) return ok("{\"text\":\"wrote 1\",\"images\":[]}");
+            if (s.path().equals("/tb/act/read")) {
+                boolean first = s.raw().contains("\"offset\":0,");
+                return ok(first ? "{\"text\":\"" + big + "\"}" : "{\"base64\":\"" + Base64.getEncoder().encodeToString(new byte[] {(byte) 0xff, 1}) + "\"}");
+            }
+            return new String[] {"404", "{}"};
+        })) {
+            base[0] = f.base;
+            Kloudlite.ExportResult e = f.kl.toolBoxes().export(new Kloudlite.ExportForma().box("cad").path("out/plate.step"));
+            eq(List.of("out/plate.step"), e.paths);
+            byte[] bytes = f.kl.toolBoxes().download("cad", "out/plate.step");
+            eq(1024 * 1024 + 2, bytes.length);
+            eq((byte) 0xff, bytes[1024 * 1024]);
+            List<Object> reads = new ArrayList<>();
+            for (Seen s : f.seen) if (s.path().equals("/tb/act/read")) reads.add(s.body().get("offset") + ":" + s.body().get("length"));
+            eq(List.of("0:1048576", "1048576:1048576"), reads);
+            Seen lastDoor = f.seen.stream().filter(s -> s.path().endsWith("/door")).reduce((a, b) -> b).get();
+            eq("view", lastDoor.body().get("mode"));
+        }
+    }
+
+    static void embedUrlAsksForAnEmbedDoor() throws Exception {
+        try (Fake f = new Fake(s -> ok("{\"url\":\"u\",\"token\":\"t\",\"mode\":\"view\",\"embed_url\":\"https://gw/toolbox/tb-1/embed#t\"}"))) {
+            eq("https://gw/toolbox/tb-1/embed#t", f.kl.toolBoxes().embedUrl(new Kloudlite.EmbedToolBox().box("cad").ttlSecs(600)));
+            eq(Map.of("mode", "view", "embed", true, "ttlSecs", 600L), f.seen.get(0).body());
+        }
+    }
+
+    static void lifecycleRoutesAndACodedRefusalCarryCodeAndHint() throws Exception {
+        try (Fake f = new Fake(s -> s.path().startsWith("/v1/tool-boxes/cad/start")
+                ? new String[] {"409", "{\"code\":\"RUNNING_LIMIT\",\"message\":\"too many\"}"} : new String[] {"201", "{}"})) {
+            f.kl.toolBoxes().create(new Kloudlite.CreateToolBox().box("cad").kind("forma").running(false));
+            eq(Map.of("name", "cad", "kind", "forma", "running", false), f.seen.get(0).body());
+            f.kl.toolBoxes().handoff("cad", null);
+            eq("/v1/tool-boxes/cad/handoff", f.seen.get(1).path());
+            eq(true, f.seen.get(1).body().containsKey("agent") && f.seen.get(1).body().get("agent") == null);
+            try {
+                f.kl.toolBoxes().start("cad");
+                throw new AssertionError("expected ApiException");
+            } catch (Kloudlite.ApiException e) {
+                eq(409, e.status);
+                eq("RUNNING_LIMIT", e.code);
+                eq(true, e.hint.contains("stop another"));
+            }
+        }
+    }
+
+    static void browserTargetsFlattenAndAServerHintWins() throws Exception {
+        try (Fake f = new Fake(s -> s.raw().contains("\"click\"")
+                ? new String[] {"400", "{\"code\":\"AMBIGUOUS\",\"message\":\"3 match\",\"hint\":\"add nth\"}"} : ok("{\"ok\":true}"))) {
+            Kloudlite.BrowserSandboxes b = f.kl.browserSandboxes();
+            b.type(new Kloudlite.BrowserType().sandbox("b").target(Kloudlite.Target.byText("Message").nth(1)).value("hi"));
+            eq(Map.of("text", "Message", "nth", 1L, "value", "hi", "action", "type"), f.seen.get(0).body());
+            b.snapshot(new Kloudlite.BrowserSnapshot().sandbox("b").maxChars(2000).interactiveOnly(true).offset(40));
+            eq(Map.of("max_chars", 2000L, "interactive_only", true, "offset", 40L, "action", "snapshot"), f.seen.get(1).body());
+            try {
+                b.click(new Kloudlite.BrowserClick().sandbox("b").target(Kloudlite.Target.at(1, 2)));
+                throw new AssertionError("expected ApiException");
+            } catch (Kloudlite.ApiException e) {
+                eq("AMBIGUOUS", e.code);
+                eq("add nth", e.hint);
+            }
+        }
+    }
+
+    static void askHumanCallsAgainWhileWaiting() throws Exception {
+        int[] n = {0};
+        try (Fake f = new Fake(s -> ok(++n[0] < 3 ? "{\"state\":\"waiting\",\"handedBack\":false,\"remaining_secs\":10}"
+                : "{\"state\":\"handed_back\",\"handedBack\":true,\"controller\":\"agent\"}"))) {
+            String r = f.kl.browserSandboxes().askHuman(new Kloudlite.BrowserAskHuman().sandbox("b").reason("captcha").waitSecs(300));
+            eq("handed_back", json(r).get("state"));
+            eq(3, f.seen.size());
+            eq(Map.of("action", "ask_human", "reason", "captcha", "wait_secs", 300L), f.seen.get(0).body());
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        actOpensAControlDoorThenPostsToActPath();
+        exportAnswersPathsAndDownloadReadsInChunks();
+        embedUrlAsksForAnEmbedDoor();
+        lifecycleRoutesAndACodedRefusalCarryCodeAndHint();
+        browserTargetsFlattenAndAServerHintWins();
+        askHumanCallsAgainWhileWaiting();
+        System.out.println("ok: 6 passed");
+    }
+}

@@ -25,6 +25,7 @@ if sys.version_info < (3, 9):  # asyncio.to_thread; annotations stay lazy, so th
     raise ImportError("kloudlite.py needs Python 3.9 or later, found %d.%d" % sys.version_info[:2])
 
 import asyncio
+import base64
 import contextlib
 import functools
 import json
@@ -36,20 +37,49 @@ import urllib.parse
 import urllib.request
 import uuid
 
-__all__ = ["Kloudlite", "ApiError", "CapsuleTerminated"]
+__all__ = ["Kloudlite", "ApiError", "CapsuleTerminated", "ERROR_HINTS"]
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 USER_AGENT = f"kloudlite-sdk-python/{VERSION}"
 NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
 
 
-class ApiError(Exception):
-    """A non-2xx answer. ``status`` is the HTTP code, ``message`` the server's text."""
+# What to do about each error code, when the server sends no ``hint`` of its own.
+ERROR_HINTS = {
+    "STOPPED": "start the box, then repeat the action; nothing starts one implicitly",
+    "RUNNING_LIMIT": "stop another running box first, or create this one with running=False",
+    "NO_CAPACITY": "no capacity right now; retry in a little while",
+    "QUEUE_FULL": "the box has 16 actions waiting; wait for some to finish, then retry",
+    "HUMAN_IN_CONTROL": "a person holds control; wait until they hand back, then retry (read-only actions still run)",
+    "NOT_CONTROLLER": "another agent controls this box; ask its owner to hand it off (handoff), or open a view door",
+    "VIEW_ONLY": "a view door cannot write; open a control door",
+    "BAD_INPUT": "check the input against the action's schema (describe, or kinds)",
+    "NO_SUCH_ACTION": "list the kind's actions with describe or kinds",
+    "ACTION_TIMEOUT": "the action ran past its timeout; split the work into smaller actions",
+    "ENGINE_RESTARTED": "the engine died and was restarted with the scene replayed; retry the action",
+    "TOO_LARGE": "ask for less: read with offset and length, or write a smaller file",
+    "BAD_PATH": "use a relative path under files/ with one of the kind's extensions, no .. and no symlink out",
+    "ENGINE_ERROR": "the engine refused the input; fix it from the message (nothing was journaled)",
+    "JOURNAL_FULL": "the engine journal is full: tx reset, then rebuild the scene from a script in files/",
+    "ENGINE_MISMATCH": "the box's engine would not start or lacks a tool; upgrade the box",
+    "KIND_MISMATCH": "the box's disk was made for another kind version; upgrade the box",
+    "AMBIGUOUS": "add nth (0-based) or exact=True, or use a ref from a snapshot",
+    "DIALOG_OPEN": "answer it with dialog (accept True or False, prompt_text for a prompt), then retry",
+    "HUMAN_NEEDED": "call ask_human with a reason and wait until the person hands back; never try to solve or get around it",
+}
 
-    def __init__(self, status: int, message: str):
-        super().__init__(f"{status}: {message}")
+
+class ApiError(Exception):
+    """A non-2xx answer. ``status`` is the HTTP code, ``message`` the server's text; ``code`` and
+    ``hint`` are set when the server answered ``{code, message, hint?}`` (the hint falls back to
+    ``ERROR_HINTS``)."""
+
+    def __init__(self, status: int, message: str, code: str | None = None, hint: str | None = None):
+        super().__init__(f"{status}: {message}" + (f" [{code}]" if code else ""))
         self.status = status
         self.message = message
+        self.code = code
+        self.hint = hint
 
 
 def _login() -> dict:
@@ -93,6 +123,7 @@ class Kloudlite:
         self.code_boxes = CodeBoxes(self)
         self.mcp_servers = McpServers(self)
         self.browser_sandboxes = BrowserSandboxes(self)
+        self.tool_boxes = ToolBoxes(self)
 
     def quota(self, *, owner: str | None = None):
         """The ceiling and what is against it; ``owner`` defaults to the caller's own."""
@@ -114,7 +145,7 @@ class Kloudlite:
             with urllib.request.urlopen(req, timeout=self._timeout if timeout == "default" else timeout) as resp:
                 raw, headers = resp.read(), resp.headers
         except urllib.error.HTTPError as e:
-            raise ApiError(e.code, _error_text(e.read())) from None
+            raise _api_error(e.code, e.read()) from None
         if text:
             return raw.decode(errors="replace"), headers
         return (json.loads(raw) if raw else None), headers
@@ -366,7 +397,7 @@ class Ide:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as e:
-            raise ApiError(e.code, _error_text(e.read())) from None
+            raise _api_error(e.code, e.read()) from None
         return json.loads(raw) if raw else None
 
 
@@ -888,6 +919,10 @@ class McpServers:
                                query={"owner": team, **(query or {})})
 
 
+# One ask_human call is held up to 50 s by the service; the client waits past that.
+ASK_HUMAN_CALL_S = 70.0
+
+
 class BrowserSandboxes:
     """Cloud Chromium browsers that keep cookies, storage, tabs and downloads, over
     ``/v1/browser-sandboxes``. A sandbox is named ``"name"``, ``"team/name"`` or by its id."""
@@ -940,6 +975,101 @@ class BrowserSandboxes:
         every other keyword is that action's own argument."""
         return self._at("POST", sandbox, "/actions", body=_drop({"action": action, **args}))
 
+    # ── typed helpers over act ─────────────────────────────────────────────
+    # A ``target`` is a dict: {"ref"} | {"text", "nth"?, "exact"?} | {"x", "y"}, plus an optional "tab";
+    # it is flattened into the action's arguments.
+
+    def snapshot(self, *, sandbox: str, tab: str | None = None, scope: str | None = None,
+                 max_chars: int | None = None, interactive_only: bool | None = None,
+                 offset: int | None = None):
+        """The page as an accessibility tree with refs: ``{tab, url, title, tree, refs, truncated,
+        next_offset?, challenge?, hint?}``. ``scope`` (a ref or text) narrows it; ``offset`` (lines)
+        pages on from ``next_offset``; ``challenge`` means a captcha: see :meth:`ask_human`."""
+        return self.act(sandbox=sandbox, action="snapshot", tab=tab, scope=scope, max_chars=max_chars,
+                        interactive_only=interactive_only, offset=offset)
+
+    def click(self, *, sandbox: str, target: dict, button: str | None = None,
+              count: int | None = None, modifiers: list | None = None):
+        """``{url?, navigated?, opened_tab?, dialog?, message?}``: what the click changed."""
+        return self.act(sandbox=sandbox, action="click", **target, button=button, count=count,
+                        modifiers=modifiers)
+
+    def dblclick(self, *, sandbox: str, target: dict, button: str | None = None,
+                 modifiers: list | None = None):
+        return self.act(sandbox=sandbox, action="dblclick", **target, button=button, modifiers=modifiers)
+
+    def drag(self, *, sandbox: str, target: dict, to: dict | None = None,
+             to_x: int | None = None, to_y: int | None = None):
+        """Drag ``target`` onto ``to`` (a target) or the point ``to_x``/``to_y``."""
+        return self.act(sandbox=sandbox, action="drag", **target, to=to, to_x=to_x, to_y=to_y)
+
+    def hover(self, *, sandbox: str, target: dict):
+        return self.act(sandbox=sandbox, action="hover", **target)
+
+    def focus(self, *, sandbox: str, target: dict):
+        return self.act(sandbox=sandbox, action="focus", **target)
+
+    def type(self, *, sandbox: str, target: dict, value: str, submit: bool | None = None):
+        """Type ``value`` into ``target``; ``submit`` presses Enter after."""
+        return self.act(sandbox=sandbox, action="type", **target, value=value, submit=submit)
+
+    def select(self, *, sandbox: str, target: dict, value: str):
+        return self.act(sandbox=sandbox, action="select", **target, value=value)
+
+    def upload(self, *, sandbox: str, target: dict, path: str | None = None,
+               name: str | None = None, content_b64: str | None = None):
+        """Put a file into a file input: ``path`` in the sandbox's files area, or ``name`` with ``content_b64``."""
+        return self.act(sandbox=sandbox, action="upload", **target, path=path, name=name,
+                        content_b64=content_b64)
+
+    def scroll(self, *, sandbox: str, target: dict | None = None, direction: str | None = None,
+               amount: int | None = None):
+        """No target: the page; a target alone: into view; ``direction`` with ``amount`` (CSS px) wheels."""
+        return self.act(sandbox=sandbox, action="scroll", **(target or {}), direction=direction,
+                        amount=amount)
+
+    def read_text(self, *, sandbox: str, target: dict | None = None, max_chars: int | None = None,
+                  file: str | None = None):
+        """``{text, chars, truncated}``: ``innerText`` of ``target``, the page, or a downloaded ``file``."""
+        return self.act(sandbox=sandbox, action="read_text", **(target or {}), max_chars=max_chars,
+                        file=file)
+
+    def wait_for(self, *, sandbox: str, text: str | None = None, selector: str | None = None,
+                 url: str | None = None, ref: str | None = None, idle: bool | None = None,
+                 gone: bool | None = None, timeout_ms: int | None = None, tab: str | None = None):
+        """Wait for one of ``text``, ``selector``, ``url`` (contains), ``ref`` or ``idle``; ``gone`` waits for it to go away."""
+        return self.act(sandbox=sandbox, action="wait_for", text=text, selector=selector, url=url,
+                        ref=ref, idle=idle, gone=gone, timeout_ms=timeout_ms, tab=tab)
+
+    def dialog(self, *, sandbox: str, accept: bool, prompt_text: str | None = None,
+               tab: str | None = None):
+        """Answer the tab's open JS dialog."""
+        return self.act(sandbox=sandbox, action="dialog", accept=accept, prompt_text=prompt_text, tab=tab)
+
+    def switch_tab(self, *, sandbox: str, tab: str):
+        return self.act(sandbox=sandbox, action="switch_tab", tab=tab)
+
+    def media(self, *, sandbox: str, target: dict, op: str, time: float | None = None):
+        """``op``: play, pause, seek (to ``time`` seconds), mute or unmute a video or audio element."""
+        return self.act(sandbox=sandbox, action="media", **target, op=op, time=time)
+
+    def downloads(self, *, sandbox: str):
+        """``{files, in_progress}``: finished downloads and those still running."""
+        return self.act(sandbox=sandbox, action="downloads")
+
+    def ask_human(self, *, sandbox: str, reason: str, wait_secs: int | None = None):
+        """Ask a person to take over (a captcha, a login) and wait until they hand back or
+        ``wait_secs`` runs out: ``{state, handedBack, controller, remaining_secs?, hint?}``. The
+        service holds each call up to 50 s and answers ``waiting``; this calls again until the
+        state is not ``waiting``."""
+        team, name = _owned(sandbox)
+        while True:
+            r = self._c._request("POST", f"/v1/browser-sandboxes/{_seg(name)}/actions",
+                                 _drop({"action": "ask_human", "reason": reason, "wait_secs": wait_secs}),
+                                 {"owner": team}, timeout=ASK_HUMAN_CALL_S)[0]
+            if r.get("state") != "waiting":
+                return r
+
     def control(self, *, sandbox: str, action: str):
         """``"take"``: a person takes control from the agent; ``"release"`` hands it back."""
         return self._at("POST", sandbox, "/control", body={"action": action})
@@ -957,6 +1087,167 @@ class BrowserSandboxes:
     def _at(self, method: str, sandbox: str, tail: str = "", body=None):
         team, name = _owned(sandbox)
         return self._c.request(method, f"/v1/browser-sandboxes/{_seg(name)}{tail}", body=body,
+                               query={"owner": team})
+
+
+# The most one ``read`` answers; ``download`` reads in chunks of it. Above the longest action timeout (30 min).
+TOOLBOX_READ_MAX = 1024 * 1024
+TOOLBOX_ACT_S = 1830.0
+
+
+class ToolBoxes:
+    """Tool boxes, over ``/v1/tool-boxes``: one engine of a KIND (phase 1: ``forma``, 3D modeling)
+    in a VM of its own, with state that outlives stop and start. A box is named ``"name"``,
+    ``"team/name"`` or by its id (``tb-…``). Actions go through the box's door: ``POST /door``, then
+    ``POST {url}/act/{action}``. A writing action needs a ``control`` door, which only the box's one
+    agent gets (403 ``NOT_CONTROLLER`` for anyone else). ``mode`` is ``"control"`` or ``"view"``."""
+
+    def __init__(self, client: Kloudlite):
+        self._c = client
+
+    def kinds(self):
+        """The catalog: each kind's id, classes and whole manifest (actions with input schemas)."""
+        return self._c.request("GET", "/v1/tool-kinds")
+
+    def create(self, *, box: str, kind: str, class_: str | None = None, size_gb: int | None = None,
+               running: bool | None = None, idle_stop_minutes: int | None = None,
+               from_box: str | None = None, from_snapshot: str | int | None = None):
+        """201 with the box; it starts running unless ``running`` is false. ``from_box`` (with
+        ``from_snapshot``, else its newest) clones."""
+        team, name = _owned(box)
+        return self._c.request("POST", "/v1/tool-boxes", body=_drop({
+            "name": name, "kind": kind, "team": team, "class": class_, "sizeGb": size_gb,
+            "running": running, "idleStopMinutes": idle_stop_minutes,
+            "from": _drop({"box": from_box, "snapshot": from_snapshot}) if from_box else None}))
+
+    def list(self, *, team: str | None = None, kind: str | None = None):
+        return self._c.request("GET", "/v1/tool-boxes", query={"team": team, "kind": kind})
+
+    def get(self, *, box: str):
+        return self._at("GET", box)
+
+    def delete(self, *, box: str):
+        """202; its disk and snapshots go with it. The owner or a team admin only."""
+        return self._at("DELETE", box)
+
+    def start(self, *, box: str):
+        """409 ``RUNNING_LIMIT`` past 2 running per owner."""
+        return self._at("POST", box, "/start")
+
+    def stop(self, *, box: str):
+        return self._at("POST", box, "/stop")
+
+    def patch(self, *, box: str, idle_stop_minutes: int | None = None, class_: str | None = None,
+              size_gb: int | None = None):
+        """A class or size applies at the next start; a size only grows."""
+        return self._at("PATCH", box, body=_drop({
+            "idleStopMinutes": idle_stop_minutes, "class": class_, "sizeGb": size_gb}))
+
+    def handoff(self, *, box: str, agent: str | None):
+        """Give control to ``agent`` (``token:<id16>`` or ``netgroup:<name>``); ``None`` frees it for
+        the next agent that opens a control door."""
+        return self._at("POST", box, "/handoff", body={"agent": agent})
+
+    def upgrade(self, *, box: str):
+        """Move a stopped box to its kind's newest version (empties the journal)."""
+        return self._at("POST", box, "/upgrade")
+
+    def door(self, *, box: str, mode: str):
+        """``{url, token, expires_at, mode, embed_url?}``: the box's service at ``url``, ``token`` its bearer."""
+        return self._at("POST", box, "/door", body={"mode": mode})
+
+    def embed_url(self, *, box: str, mode: str = "view", ttl_secs: int | None = None) -> str:
+        """An iframe-able live viewer of the box at the gateway (the token is in the URL fragment).
+        It posts ``{type: "kode:toolbox:ready"}`` and then ``{type: "kode:toolbox:event", seq,
+        action, ok, summary}`` per action to the parent page."""
+        d = self._at("POST", box, "/door", body=_drop({"mode": mode, "embed": True, "ttlSecs": ttl_secs}))
+        if not d.get("embed_url"):
+            raise RuntimeError("the door answer carried no embed_url")
+        return d["embed_url"]
+
+    def act(self, *, box: str, action: str, input: dict | None = None):
+        """Run one action of the box's kind (or a built-in) through a control door:
+        ``{text, images: [{path, bytes, png?}]}``; ``input`` is checked against its schema."""
+        return self._through(box, "control", "POST", f"/act/{_seg(action)}", input or {})
+
+    def eval(self, *, box: str, code: str, strict: bool | None = None, out: list | None = None,
+             part: str | None = None, scene: bool | None = None, size: int | None = None,
+             view: str | None = None):
+        """Forma: run Forma code against the scene; ``out`` paths are built, rendered and exported in the same call."""
+        return self.act(box=box, action="eval", input=_drop({
+            "code": code, "strict": strict, "out": out, "part": part, "scene": scene, "size": size,
+            "view": view}))
+
+    def inspect(self, *, box: str, topic: str | None = None, part: str | None = None,
+                lint: bool | None = None):
+        """Forma: read the scene (invariants), one ``part``, ``lint``, or a language ``topic``; writes nothing."""
+        return self.act(box=box, action="inspect", input=_drop({"topic": topic, "part": part, "lint": lint}))
+
+    def tx(self, *, box: str, action: str, tag: str | None = None):
+        """Forma: scene checkpoints: ``checkpoint``/``rollback`` a ``tag``, ``undo``, or ``reset`` (also empties the journal)."""
+        return self.act(box=box, action="tx", input=_drop({"action": action, "tag": tag}))
+
+    def export(self, *, box: str, path: str | None = None, paths: list | None = None,
+               part: str | None = None, scene: bool | None = None, size: int | None = None,
+               view: str | None = None):
+        """Forma: write the scene (or one ``part``) to ``path`` or ``paths`` (.glb .step .stl .3mf
+        .obj .svg .png). The answer is the action's, plus ``paths`` written."""
+        r = self.act(box=box, action="export", input=_drop({
+            "path": path, "paths": paths, "part": part, "scene": scene, "size": size, "view": view}))
+        return {**r, "paths": paths or ([path] if path else [])}
+
+    def files(self, *, box: str, path: str | None = None):
+        """The entries of a directory under ``files/`` (the root by default): ``{files: [{name, dir, size}]}``."""
+        return self._through(box, "view", "POST", "/act/files", _drop({"path": path}))
+
+    def read(self, *, box: str, path: str, offset: int | None = None, length: int | None = None):
+        """At most ``length`` (up to 1 MiB) bytes of a file from ``offset``: ``text`` when UTF-8, else ``base64``."""
+        return self._through(box, "view", "POST", "/act/read",
+                             _drop({"path": path, "offset": offset, "length": length}))
+
+    def write(self, *, box: str, path: str, content: str):
+        """Write text (at most 1 MiB) to a file under ``files/``."""
+        return self._through(box, "control", "POST", "/act/write", {"path": path, "content": content})
+
+    def describe(self, *, box: str):
+        """The kind's manifest, the engine's own descriptions and the built-ins."""
+        return self._through(box, "view", "GET", "/describe")
+
+    def download(self, *, box: str, path: str) -> bytes:
+        """A whole file's bytes, read through ``read`` 1 MiB at a time over one view door."""
+        d = self.door(box=box, mode="view")
+        ide = Ide(url=d["url"], token=d["token"])
+        out = bytearray()
+        while True:
+            r = ide._http("POST", "/act/read", {"path": path, "offset": len(out), "length": TOOLBOX_READ_MAX})
+            b = base64.b64decode(r["base64"]) if r.get("base64") is not None else (r.get("text") or "").encode()
+            out += b
+            if len(b) < TOOLBOX_READ_MAX:
+                return bytes(out)
+
+    def history(self, *, box: str):
+        """The box's recent actions (the last 200), read through the api."""
+        return self._at("GET", box, "/history")
+
+    def snapshots(self, *, box: str):
+        """Newest first."""
+        return self._at("GET", box, "/snapshots")
+
+    def take_snapshot(self, *, box: str, message: str | None = None):
+        """202 ``{snapshot, version}``; a running box is 409: stop it first."""
+        return self._at("POST", box, "/snapshots", body=_drop({"message": message}))
+
+    def restore(self, *, box: str, snapshot: str | int):
+        """A stopped box's disk goes back to ``snapshot`` (a version or an id) before its next start."""
+        return self._at("POST", box, "/restore", body={"from": snapshot})
+
+    def _through(self, box: str, mode: str, method: str, path: str, body=None):
+        d = self.door(box=box, mode=mode)
+        return Ide(url=d["url"], token=d["token"], timeout=TOOLBOX_ACT_S)._http(method, path, body)
+
+    def _at(self, method: str, box: str, tail: str = "", body=None):
+        team, name = _owned(box)
+        return self._c.request(method, f"/v1/tool-boxes/{_seg(name)}{tail}", body=body,
                                query={"owner": team})
 
 
@@ -1409,13 +1700,15 @@ class Run:
         raise ValueError(f"run {self.id} has no job {job!r}; its jobs are {keys}")
 
 
-def _error_text(raw: bytes) -> str:
-    """The server answers errors as ``{"error": …}`` or plain text; take either."""
+def _api_error(status: int, raw: bytes) -> ApiError:
+    """The error of a non-2xx answer: ``{code, message|error, hint?}``, ``{error}``, or plain text."""
     text = raw.decode(errors="replace").strip()
     try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict) and "error" in parsed:
-            return str(parsed["error"])
+        p = json.loads(text)
     except ValueError:
-        pass
-    return text or "request failed"
+        p = None
+    if isinstance(p, dict) and ("error" in p or "code" in p or "message" in p):
+        code = p["code"] if isinstance(p.get("code"), str) else None
+        hint = p["hint"] if isinstance(p.get("hint"), str) else ERROR_HINTS.get(code) if code else None
+        return ApiError(status, str(p.get("message") or p.get("error") or code), code, hint)
+    return ApiError(status, text or "request failed")

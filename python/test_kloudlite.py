@@ -1,0 +1,127 @@
+"""Run: python3 -m unittest. A fake api and box door on 127.0.0.1."""
+import base64
+import json
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from kloudlite import ApiError, Kloudlite
+
+
+class Fake:
+    def __init__(self, handler):
+        self.seen = []
+        fake = self
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                s = {"method": self.command, "path": self.path, "auth": self.headers.get("Authorization"),
+                     "body": json.loads(raw) if raw else None}
+                fake.seen.append(s)
+                status, out = handler(s)
+                data = json.dumps(out).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_PUT = do_PATCH = do_DELETE = do_POST
+
+            def log_message(self, *a):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), H)
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.kl = Kloudlite(base_url=self.base, token="t0")
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ToolBoxTest(unittest.TestCase):
+    def test_act_opens_control_door_then_posts_to_act(self):
+        f = Fake(lambda s: (200, {"url": f.base + "/toolbox/tb-1", "token": "door", "mode": s["body"]["mode"]})
+                 if s["path"] == "/v1/tool-boxes/cad/door?owner=acme" else
+                 (200, {"text": "ok", "images": [{"path": "a.png", "bytes": 3, "png": "AAAA"}]})
+                 if s["path"] == "/toolbox/tb-1/act/eval" else (404, {"error": "no"}))
+        self.addCleanup(f.close)
+        r = f.kl.tool_boxes.eval(box="acme/cad", code="cube(1)", out=["a.png"])
+        self.assertEqual(r["images"][0]["png"], "AAAA")
+        self.assertEqual(f.seen[0]["body"], {"mode": "control"})
+        self.assertEqual(f.seen[1]["auth"], "Bearer door")
+        self.assertEqual(f.seen[1]["body"], {"code": "cube(1)", "out": ["a.png"]})
+
+    def test_export_paths_and_chunked_download(self):
+        big = "x" * (1024 * 1024)
+
+        def h(s):
+            if s["path"].endswith("/door"):
+                return 200, {"url": f.base + "/tb", "token": "d", "mode": s["body"]["mode"]}
+            if s["path"] == "/tb/act/export":
+                return 200, {"text": "wrote 1", "images": []}
+            if s["path"] == "/tb/act/read":
+                return 200, {"text": big} if s["body"]["offset"] == 0 else {"base64": base64.b64encode(b"\xff\x01").decode()}
+            return 404, {}
+        f = Fake(h)
+        self.addCleanup(f.close)
+        e = f.kl.tool_boxes.export(box="cad", path="out/plate.step")
+        self.assertEqual(e["paths"], ["out/plate.step"])
+        data = f.kl.tool_boxes.download(box="cad", path="out/plate.step")
+        self.assertEqual(len(data), 1024 * 1024 + 2)
+        self.assertEqual(data[1024 * 1024], 0xFF)
+        reads = [s for s in f.seen if s["path"] == "/tb/act/read"]
+        self.assertEqual([[s["body"]["offset"], s["body"]["length"]] for s in reads], [[0, 1048576], [1048576, 1048576]])
+        self.assertEqual([s for s in f.seen if s["path"].endswith("/door")][-1]["body"]["mode"], "view")
+
+    def test_embed_url(self):
+        f = Fake(lambda s: (200, {"url": "u", "token": "t", "mode": "view", "embed_url": "https://gw/toolbox/tb-1/embed#t"}))
+        self.addCleanup(f.close)
+        self.assertEqual(f.kl.tool_boxes.embed_url(box="cad", ttl_secs=600), "https://gw/toolbox/tb-1/embed#t")
+        self.assertEqual(f.seen[0]["body"], {"mode": "view", "embed": True, "ttlSecs": 600})
+
+    def test_lifecycle_and_coded_refusal(self):
+        f = Fake(lambda s: (409, {"code": "RUNNING_LIMIT", "message": "too many"})
+                 if s["path"].startswith("/v1/tool-boxes/cad/start") else (201, {}))
+        self.addCleanup(f.close)
+        f.kl.tool_boxes.create(box="cad", kind="forma", running=False)
+        self.assertEqual(f.seen[0]["body"], {"name": "cad", "kind": "forma", "running": False})
+        f.kl.tool_boxes.handoff(box="cad", agent=None)
+        self.assertEqual((f.seen[1]["path"], f.seen[1]["body"]), ("/v1/tool-boxes/cad/handoff", {"agent": None}))
+        with self.assertRaises(ApiError) as cm:
+            f.kl.tool_boxes.start(box="cad")
+        self.assertEqual((cm.exception.status, cm.exception.code), (409, "RUNNING_LIMIT"))
+        self.assertIn("stop another", cm.exception.hint)
+
+    def test_browser_targets_flatten_and_server_hint_wins(self):
+        f = Fake(lambda s: (400, {"code": "AMBIGUOUS", "message": "3 match", "hint": "add nth"})
+                 if s["body"].get("action") == "click" else (200, {"ok": True}))
+        self.addCleanup(f.close)
+        f.kl.browser_sandboxes.type(sandbox="b", target={"text": "Message", "nth": 1}, value="hi")
+        self.assertEqual(f.seen[0]["body"], {"text": "Message", "nth": 1, "value": "hi", "action": "type"})
+        f.kl.browser_sandboxes.snapshot(sandbox="b", max_chars=2000, interactive_only=True, offset=40)
+        self.assertEqual(f.seen[1]["body"], {"max_chars": 2000, "interactive_only": True, "offset": 40, "action": "snapshot"})
+        with self.assertRaises(ApiError) as cm:
+            f.kl.browser_sandboxes.click(sandbox="b", target={"x": 1, "y": 2})
+        self.assertEqual((cm.exception.code, cm.exception.hint), ("AMBIGUOUS", "add nth"))
+
+    def test_ask_human_loops_while_waiting(self):
+        n = [0]
+
+        def h(s):
+            n[0] += 1
+            return 200, ({"state": "waiting", "handedBack": False, "remaining_secs": 10} if n[0] < 3
+                         else {"state": "handed_back", "handedBack": True, "controller": "agent"})
+        f = Fake(h)
+        self.addCleanup(f.close)
+        r = f.kl.browser_sandboxes.ask_human(sandbox="b", reason="captcha", wait_secs=300)
+        self.assertEqual(r["state"], "handed_back")
+        self.assertEqual(len(f.seen), 3)
+        self.assertEqual(f.seen[0]["body"], {"action": "ask_human", "reason": "captcha", "wait_secs": 300})
+
+
+if __name__ == "__main__":
+    unittest.main()

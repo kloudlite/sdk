@@ -26,18 +26,46 @@ require "timeout"
 require "uri"
 
 module Kloudlite
-  VERSION = "0.7.0"
+  VERSION = "0.8.0"
   USER_AGENT = "kloudlite-sdk-ruby/#{VERSION}".freeze
   NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
 
-  # A non-2xx answer. +status+ is the HTTP code, +message+ the server's text.
-  class ApiError < StandardError
-    attr_reader :status, :message
+  # What to do about each code a tool box or browser sandbox answers in {code, message, hint?},
+  # when the server sends no hint of its own.
+  ERROR_HINTS = {
+    "STOPPED" => "start the box, then repeat the action; nothing starts one implicitly",
+    "RUNNING_LIMIT" => "stop another running box first, or create this one with running: false",
+    "NO_CAPACITY" => "no capacity right now; retry in a little while",
+    "QUEUE_FULL" => "the box has 16 actions waiting; wait for some to finish, then retry",
+    "HUMAN_IN_CONTROL" => "a person holds control; wait until they hand back, then retry (read-only actions still run)",
+    "NOT_CONTROLLER" => "another agent controls this box; ask its owner to hand it off (handoff), or open a view door",
+    "VIEW_ONLY" => "a view door cannot write; open a control door",
+    "BAD_INPUT" => "check the input against the action's schema (describe, or kinds)",
+    "NO_SUCH_ACTION" => "list the kind's actions with describe or kinds",
+    "ACTION_TIMEOUT" => "the action ran past its timeout; split the work into smaller actions",
+    "ENGINE_RESTARTED" => "the engine died and was restarted with the scene replayed; retry the action",
+    "TOO_LARGE" => "ask for less: read with offset and length, or write a smaller file",
+    "BAD_PATH" => "use a relative path under files/ with one of the kind's extensions, no .. and no symlink out",
+    "ENGINE_ERROR" => "the engine refused the input; fix it from the message (nothing was journaled)",
+    "JOURNAL_FULL" => "the engine journal is full: tx reset, then rebuild the scene from a script in files/",
+    "ENGINE_MISMATCH" => "the box's engine would not start or lacks a tool; upgrade the box",
+    "KIND_MISMATCH" => "the box's disk was made for another kind version; upgrade the box",
+    "AMBIGUOUS" => "add nth (0-based) or exact: true, or use a ref from a snapshot",
+    "DIALOG_OPEN" => "answer it with dialog (accept true or false, prompt_text for a prompt), then retry",
+    "HUMAN_NEEDED" => "call ask_human with a reason and wait until the person hands back; never try to solve or get around it"
+  }.freeze
 
-    def initialize(status, message)
+  # A non-2xx answer. +status+ is the HTTP code, +message+ the server's text; +code+ and +hint+
+  # are set when the server answered {code, message, hint?} (the hint falls back to ERROR_HINTS).
+  class ApiError < StandardError
+    attr_reader :status, :message, :code, :hint
+
+    def initialize(status, message, code = nil, hint = nil)
       @status = status
       @message = message
-      super("#{status}: #{message}")
+      @code = code
+      @hint = hint
+      super("#{status}: #{message}#{" [#{code}]" if code}")
     end
   end
 
@@ -87,7 +115,7 @@ module Kloudlite
   class Client
     attr_reader :workspaces, :environments, :netgroups, :volumes,
                 :secrets, :connectors, :capsules, :pipelines,
-                :static_sandboxes, :code_boxes, :mcp_servers, :browser_sandboxes
+                :static_sandboxes, :code_boxes, :mcp_servers, :browser_sandboxes, :tool_boxes
 
     def initialize(base_url: nil, token: nil, timeout: 30)
       base_url = presence(base_url) || presence(ENV["KLOUDLITE_URL"])
@@ -115,6 +143,7 @@ module Kloudlite
       @code_boxes = CodeBoxes.new(self)
       @mcp_servers = McpServers.new(self)
       @browser_sandboxes = BrowserSandboxes.new(self)
+      @tool_boxes = ToolBoxes.new(self)
     end
 
     # The ceiling and what is against it; +owner+ defaults to the caller's own.
@@ -124,21 +153,25 @@ module Kloudlite
 
     # One HTTP round trip. Returns parsed JSON (or nil on an empty body);
     # raises ApiError on any non-2xx status.
-    def request(method, path, body: nil, query: nil)
-      text = perform(method, path, body, query, "application/json", @timeout).body
+    def request(method, path, body: nil, query: nil, timeout: nil)
+      text = perform(method, path, body, query, "application/json", timeout || @timeout).body
       text.nil? || text.empty? ? nil : JSON.parse(text)
     end
 
-    # The server answers errors as {"error": …} or plain text; take either. Shared with Ide.
-    def self.error_text(raw)
+    # The error of a non-2xx answer: {code, message|error, hint?}, {error} or plain text. Shared with Ide.
+    def self.api_error(status, raw)
       text = (raw || "").strip
       begin
-        parsed = JSON.parse(text)
-        return parsed["error"].to_s if parsed.is_a?(Hash) && parsed.key?("error")
+        p = JSON.parse(text)
+        if p.is_a?(Hash) && (p.key?("error") || p.key?("code") || p.key?("message"))
+          code = p["code"].is_a?(String) ? p["code"] : nil
+          hint = p["hint"].is_a?(String) ? p["hint"] : (code && ERROR_HINTS[code])
+          return ApiError.new(status, (p["message"] || p["error"] || code).to_s, code, hint)
+        end
       rescue JSON::ParserError
         # plain text
       end
-      text.empty? ? "request failed" : text
+      ApiError.new(status, text.empty? ? "request failed" : text)
     end
 
     private
@@ -172,7 +205,7 @@ module Kloudlite
       end
       resp = Net::HTTP.start(uri.hostname, uri.port, use_ssl: uri.scheme == "https",
                              open_timeout: @timeout, read_timeout: read_timeout) { |http| http.request(req) }
-      raise ApiError.new(resp.code.to_i, self.class.error_text(resp.body)) unless resp.is_a?(Net::HTTPSuccess)
+      raise self.class.api_error(resp.code.to_i, resp.body) unless resp.is_a?(Net::HTTPSuccess)
       resp
     end
   end
@@ -412,7 +445,7 @@ module Kloudlite
       resp = Net::HTTP.start(uri.hostname, uri.port,
                              use_ssl: uri.scheme == "https",
                              open_timeout: @timeout, read_timeout: @timeout) { |http| http.request(req) }
-      raise ApiError.new(resp.code.to_i, Client.error_text(resp.body)) unless resp.is_a?(Net::HTTPSuccess)
+      raise Client.api_error(resp.code.to_i, resp.body) unless resp.is_a?(Net::HTTPSuccess)
       resp.body.nil? || resp.body.empty? ? nil : JSON.parse(resp.body)
     end
   end
@@ -946,11 +979,288 @@ module Kloudlite
       at("POST", sandbox, "/restore", body: { from: snapshot })
     end
 
+    # The helpers below wrap +act+. A +target+ is { ref: } | { text:, nth:?, exact:? } | { x:, y: },
+    # plus an optional tab:, and is flattened into the action's arguments.
+
+    # The page as an accessibility tree with refs; +scope+ (a ref or text) narrows it, +offset+
+    # (lines) pages on from the answer's "next_offset"; "challenge" says a captcha needs a person
+    # (see ask_human). Answers tab, url, title, tree, refs, truncated.
+    def snapshot(sandbox:, tab: nil, scope: nil, max_chars: nil, interactive_only: nil, offset: nil)
+      act(sandbox: sandbox, action: "snapshot", tab: tab, scope: scope, max_chars: max_chars,
+          interactive_only: interactive_only, offset: offset)
+    end
+
+    # Answers what the click changed: "url", "navigated", "opened_tab", "dialog", "message".
+    def click(sandbox:, target:, button: nil, count: nil, modifiers: nil)
+      act(sandbox: sandbox, action: "click", **target, button: button, count: count, modifiers: modifiers)
+    end
+
+    def dblclick(sandbox:, target:, button: nil, modifiers: nil)
+      act(sandbox: sandbox, action: "dblclick", **target, button: button, modifiers: modifiers)
+    end
+
+    # Drag +target+ onto +to+ (a target, kept nested) or the point +to_x+/+to_y+.
+    def drag(sandbox:, target:, to: nil, to_x: nil, to_y: nil)
+      act(sandbox: sandbox, action: "drag", **target, to: to, to_x: to_x, to_y: to_y)
+    end
+
+    def hover(sandbox:, target:)
+      act(sandbox: sandbox, action: "hover", **target)
+    end
+
+    def focus(sandbox:, target:)
+      act(sandbox: sandbox, action: "focus", **target)
+    end
+
+    # Type +value+ into +target+; +submit+ presses Enter after.
+    def type(sandbox:, target:, value:, submit: nil)
+      act(sandbox: sandbox, action: "type", **target, value: value, submit: submit)
+    end
+
+    def select(sandbox:, target:, value:)
+      act(sandbox: sandbox, action: "select", **target, value: value)
+    end
+
+    # Put a file into a file input: +path+ in the sandbox's files area, or +name+ with +content_b64+.
+    def upload(sandbox:, target:, path: nil, name: nil, content_b64: nil)
+      act(sandbox: sandbox, action: "upload", **target, path: path, name: name, content_b64: content_b64)
+    end
+
+    # No target: the page; a target alone: into view; +direction+ (up/down/left/right) with +amount+
+    # (CSS px) wheels at the target or the viewport.
+    def scroll(sandbox:, target: nil, direction: nil, amount: nil)
+      act(sandbox: sandbox, action: "scroll", **(target || {}), direction: direction, amount: amount)
+    end
+
+    # innerText of +target+, the page, or a downloaded +file+; answers text, chars, truncated.
+    def read_text(sandbox:, target: nil, max_chars: nil, file: nil)
+      act(sandbox: sandbox, action: "read_text", **(target || {}), max_chars: max_chars, file: file)
+    end
+
+    # Wait for one of +text+, +selector+, +url+ (contains), +ref+ or +idle+; +gone+ waits for it to go away.
+    def wait_for(sandbox:, text: nil, selector: nil, url: nil, ref: nil, idle: nil, gone: nil, timeout_ms: nil, tab: nil)
+      act(sandbox: sandbox, action: "wait_for", text: text, selector: selector, url: url, ref: ref,
+          idle: idle, gone: gone, timeout_ms: timeout_ms, tab: tab)
+    end
+
+    # Answer the tab's open JS dialog.
+    def dialog(sandbox:, accept:, prompt_text: nil, tab: nil)
+      act(sandbox: sandbox, action: "dialog", accept: accept, prompt_text: prompt_text, tab: tab)
+    end
+
+    def switch_tab(sandbox:, tab:)
+      act(sandbox: sandbox, action: "switch_tab", tab: tab)
+    end
+
+    # Play, pause, seek (to +time+ seconds), mute or unmute a <video> or <audio>.
+    def media(sandbox:, target:, op:, time: nil)
+      act(sandbox: sandbox, action: "media", **target, op: op, time: time)
+    end
+
+    # Finished downloads ("files") and those still running ("in_progress").
+    def downloads(sandbox:)
+      act(sandbox: sandbox, action: "downloads")
+    end
+
+    # Ask a person to take over (a captcha, a login) and wait until they hand back or +wait_secs+
+    # runs out. The service holds each call up to 50 s and answers state "waiting"; this calls
+    # again until the state is not "waiting". Answers { state: handed_back|timed_out, handedBack,
+    # controller, remaining_secs?, hint? }.
+    def ask_human(sandbox:, reason:, wait_secs: nil)
+      loop do
+        r = at("POST", sandbox, "/actions", body: { action: "ask_human", reason: reason, wait_secs: wait_secs }.compact,
+               timeout: 70)
+        return r unless r.is_a?(Hash) && r["state"] == "waiting"
+      end
+    end
+
     private
 
-    def at(method, sandbox, tail = "", body: nil)
+    def at(method, sandbox, tail = "", body: nil, timeout: nil)
       owner, name = owned(sandbox)
-      @c.request(method, "/v1/browser-sandboxes/#{seg(name)}#{tail}", body: body, query: { owner: owner })
+      @c.request(method, "/v1/browser-sandboxes/#{seg(name)}#{tail}", body: body, query: { owner: owner }, timeout: timeout)
+    end
+  end
+
+  # Tool boxes, over /v1/tool-boxes: one engine of a KIND (phase 1: "forma", 3D modeling) in a VM of
+  # its own, with state that outlives stop and start. A box is named "name", "team/name" or by its
+  # id ("tb-…"). Actions go through the box's door: POST /door, then POST {url}/act/{action}. A
+  # writing action needs a "control" door, which only the box's one agent gets (403 NOT_CONTROLLER
+  # for anyone else). A refusal is an ApiError carrying +code+ and +hint+.
+  class ToolBoxes
+    include Names
+
+    # The most one +read+ answers; +download+ reads in chunks of it.
+    READ_MAX = 1024 * 1024
+    # Seconds: above the longest action timeout (30 min).
+    ACT_TIMEOUT = 1830
+
+    def initialize(client)
+      @c = client
+    end
+
+    # The catalog: each kind's id, classes and whole manifest (actions with input schemas).
+    def kinds
+      @c.request("GET", "/v1/tool-kinds")
+    end
+
+    # 201 with the box; it starts running unless +running+ is false. +klass+ is the size class;
+    # +from_box+ (with +from_snapshot+, else its newest) makes a clone.
+    def create(box:, kind:, klass: nil, size_gb: nil, running: nil, idle_stop_minutes: nil,
+               from_box: nil, from_snapshot: nil)
+      team, name = owned(box)
+      @c.request("POST", "/v1/tool-boxes",
+                 body: { name: name, kind: kind, team: team, class: klass, sizeGb: size_gb, running: running,
+                         idleStopMinutes: idle_stop_minutes,
+                         from: from_box && { box: from_box, snapshot: from_snapshot }.compact }.compact)
+    end
+
+    def list(team: nil, kind: nil)
+      @c.request("GET", "/v1/tool-boxes", query: { team: team, kind: kind })
+    end
+
+    def get(box:)
+      at("GET", box)
+    end
+
+    # 202; its disk and snapshots go with it. The owner or a team admin only.
+    def delete(box:)
+      at("DELETE", box)
+    end
+
+    # 409 RUNNING_LIMIT past 2 running per owner.
+    def start(box:)
+      at("POST", box, "/start")
+    end
+
+    def stop(box:)
+      at("POST", box, "/stop")
+    end
+
+    # A class or size applies at the next start; a size only grows.
+    def patch(box:, idle_stop_minutes: nil, klass: nil, size_gb: nil)
+      at("PATCH", box, "", { idleStopMinutes: idle_stop_minutes, class: klass, sizeGb: size_gb }.compact)
+    end
+
+    # Give control to +agent+ ("token:<id16>" or "netgroup:<name>"); nil frees it for the next agent
+    # that opens a control door.
+    def handoff(box:, agent:)
+      at("POST", box, "/handoff", { agent: agent })
+    end
+
+    # Move a stopped box to its kind's newest version (empties the journal).
+    def upgrade(box:)
+      at("POST", box, "/upgrade")
+    end
+
+    # { "url", "token", "expires_at", "mode", "embed_url"? }; +mode+ is "control" or "view".
+    def door(box:, mode:)
+      at("POST", box, "/door", { mode: mode })
+    end
+
+    # An iframe-able live viewer of the box at the gateway (the token is in the URL fragment). It
+    # posts { type: "kode:toolbox:ready" } and then, per action the box runs,
+    # { type: "kode:toolbox:event", seq:, action:, ok:, summary: } to the parent page.
+    def embed_url(box:, mode: "view", ttl_secs: nil)
+      d = at("POST", box, "/door", { mode: mode, embed: true, ttlSecs: ttl_secs }.compact)
+      d && d["embed_url"] or raise "the door answer carried no embed_url"
+    end
+
+    # Run one action of the box's kind (or a built-in) through a control door; +input+ is checked
+    # against its schema. Answers { "text", "images": [{ "path", "bytes", "png"? }] }.
+    def act(box:, action:, input: {})
+      through(box, "control", "POST", "/act/#{seg(action)}", input)
+    end
+
+    # Forma: run Forma code against the scene; +out+ paths are built, rendered and exported in the
+    # same call. +view+ is quad|front|back|right|left|top|iso.
+    def eval(box:, code:, strict: nil, out: nil, part: nil, scene: nil, size: nil, view: nil)
+      act(box: box, action: "eval",
+          input: { code: code, strict: strict, out: out, part: part, scene: scene, size: size, view: view }.compact)
+    end
+
+    # Forma: read the scene (invariants), one +part+, +lint+, or a language +topic+; writes nothing.
+    def inspect(box: nil, topic: nil, part: nil, lint: nil)
+      return super() if box.nil? # Object#inspect stays usable
+      act(box: box, action: "inspect", input: { topic: topic, part: part, lint: lint }.compact)
+    end
+
+    # Forma: scene checkpoints: "checkpoint"/"rollback" a +tag+, "undo", or "reset" (also empties the journal).
+    def tx(box:, action:, tag: nil)
+      act(box: box, action: "tx", input: { action: action, tag: tag }.compact)
+    end
+
+    # Forma: write the scene (or one +part+) to +path+ or +paths+ (.glb .step .stl .3mf .obj .svg
+    # .png). Answers the act result plus "paths", the files written (as download and read take them).
+    def export(box:, path: nil, paths: nil, part: nil, scene: nil, size: nil, view: nil)
+      input = { path: path, paths: paths, part: part, scene: scene, size: size, view: view }.compact
+      act(box: box, action: "export", input: input).merge("paths" => paths || (path ? [path] : []))
+    end
+
+    # The entries of a directory under files/ (the root by default).
+    def files(box:, path: nil)
+      through(box, "view", "POST", "/act/files", { path: path }.compact)
+    end
+
+    # At most +length+ (<= 1 MiB) bytes of a file from +offset+: "text" when UTF-8, else "base64".
+    def read(box:, path:, offset: nil, length: nil)
+      through(box, "view", "POST", "/act/read", { path: path, offset: offset, length: length }.compact)
+    end
+
+    # Write text (at most 1 MiB) to a file under files/.
+    def write(box:, path:, content:)
+      through(box, "control", "POST", "/act/write", { path: path, content: content })
+    end
+
+    # The kind's manifest, the engine's own descriptions and the built-ins.
+    def describe(box:)
+      through(box, "view", "GET", "/describe", nil)
+    end
+
+    # A whole file's bytes (a binary String), read through +read+ 1 MiB at a time over one view door.
+    def download(box:, path:)
+      d = door(box: box, mode: "view")
+      ide = Ide.new(url: d["url"], token: d["token"])
+      out = String.new(encoding: Encoding::BINARY)
+      loop do
+        r = ide.__send__(:http, "POST", "/act/read", { path: path, offset: out.bytesize, length: READ_MAX })
+        chunk = r["base64"] ? r["base64"].unpack1("m") : r["text"].to_s.encode("UTF-8").b
+        out << chunk
+        break if chunk.bytesize < READ_MAX
+      end
+      out
+    end
+
+    # The box's recent actions (the last 200), read through the api.
+    def history(box:)
+      at("GET", box, "/history")
+    end
+
+    # Newest first.
+    def snapshots(box:)
+      at("GET", box, "/snapshots")
+    end
+
+    # 202 { "snapshot", "version" }; a running box is 409: stop it first.
+    def take_snapshot(box:, message: nil)
+      at("POST", box, "/snapshots", { message: message }.compact)
+    end
+
+    # A stopped box's disk goes back to +snapshot+ (a version or an id) before its next start.
+    def restore(box:, snapshot:)
+      at("POST", box, "/restore", { from: snapshot })
+    end
+
+    private
+
+    def through(box, mode, method, path, body)
+      d = door(box: box, mode: mode)
+      Ide.new(url: d["url"], token: d["token"], timeout: ACT_TIMEOUT).__send__(:http, method, path, body)
+    end
+
+    def at(method, box, tail = "", body = nil)
+      owner, name = owned(box)
+      @c.request(method, "/v1/tool-boxes/#{seg(name)}#{tail}", body: body, query: { owner: owner })
     end
   end
 

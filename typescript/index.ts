@@ -27,7 +27,7 @@ if (typeof fetch !== "function" || typeof AbortSignal?.timeout !== "function") {
   throw new Error("kloudlite SDK needs fetch and AbortSignal.timeout: Node 20.16+ or Bun");
 }
 
-export const VERSION = "0.7.0";
+export const VERSION = "0.8.0";
 const USER_AGENT = `kloudlite-sdk-typescript/${VERSION}`;
 const NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login";
 
@@ -40,13 +40,48 @@ export interface KloudliteOptions {
   timeoutMs?: number;
 }
 
-/** A non-2xx answer. `status` is the HTTP code, `message` the server's text. */
+/** The codes a tool box (design §8.5) or a browser sandbox answers in `{code, message, hint?}`. */
+export type ErrorCode =
+  | "STOPPED" | "RUNNING_LIMIT" | "NO_CAPACITY" | "QUEUE_FULL" | "HUMAN_IN_CONTROL" | "NOT_CONTROLLER" | "VIEW_ONLY"
+  | "BAD_INPUT" | "NO_SUCH_ACTION" | "ACTION_TIMEOUT" | "ENGINE_RESTARTED" | "TOO_LARGE" | "BAD_PATH" | "ENGINE_ERROR"
+  | "JOURNAL_FULL" | "ENGINE_MISMATCH" | "KIND_MISMATCH" | "AMBIGUOUS" | "DIALOG_OPEN" | "HUMAN_NEEDED";
+
+/** What to do about each code, when the server sends no `hint` of its own. */
+export const ERROR_HINTS: Record<ErrorCode, string> = {
+  STOPPED: "start the box, then repeat the action; nothing starts one implicitly",
+  RUNNING_LIMIT: "stop another running box first, or create this one with running: false",
+  NO_CAPACITY: "no capacity right now; retry in a little while",
+  QUEUE_FULL: "the box has 16 actions waiting; wait for some to finish, then retry",
+  HUMAN_IN_CONTROL: "a person holds control; wait until they hand back, then retry (read-only actions still run)",
+  NOT_CONTROLLER: "another agent controls this box; ask its owner to hand it off (handoff), or open a view door",
+  VIEW_ONLY: "a view door cannot write; open a control door",
+  BAD_INPUT: "check the input against the action's schema (describe, or kinds)",
+  NO_SUCH_ACTION: "list the kind's actions with describe or kinds",
+  ACTION_TIMEOUT: "the action ran past its timeout; split the work into smaller actions",
+  ENGINE_RESTARTED: "the engine died and was restarted with the scene replayed; retry the action",
+  TOO_LARGE: "ask for less: read with offset and length, or write a smaller file",
+  BAD_PATH: "use a relative path under files/ with one of the kind's extensions, no .. and no symlink out",
+  ENGINE_ERROR: "the engine refused the input; fix it from the message (nothing was journaled)",
+  JOURNAL_FULL: "the engine journal is full: tx reset, then rebuild the scene from a script in files/",
+  ENGINE_MISMATCH: "the box's engine would not start or lacks a tool; upgrade the box",
+  KIND_MISMATCH: "the box's disk was made for another kind version; upgrade the box",
+  AMBIGUOUS: "add nth (0-based) or exact: true, or use a ref from a snapshot",
+  DIALOG_OPEN: "answer it with dialog (accept true or false, promptText for a prompt), then retry",
+  HUMAN_NEEDED: "call askHuman with a reason and wait until the person hands back; never try to solve or get around it",
+};
+
+/**
+ * A non-2xx answer. `status` is the HTTP code, `message` the server's text; `code` and `hint` are set when the server
+ * answered `{code, message, hint?}` (the hint falls back to {@link ERROR_HINTS}).
+ */
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
     message: string,
+    public readonly code?: ErrorCode | string,
+    public readonly hint?: string,
   ) {
-    super(`${status}: ${message}`);
+    super(`${status}: ${message}${code ? ` [${code}]` : ""}`);
     this.name = "ApiError";
   }
 }
@@ -93,6 +128,7 @@ export class Kloudlite {
   readonly codeBoxes: CodeBoxes;
   readonly mcpServers: McpServers;
   readonly browserSandboxes: BrowserSandboxes;
+  readonly toolBoxes: ToolBoxes;
   private readonly baseUrl: string;
   private readonly token: string;
   private readonly timeoutMs: number;
@@ -124,6 +160,7 @@ export class Kloudlite {
     this.codeBoxes = new CodeBoxes(this);
     this.mcpServers = new McpServers(this);
     this.browserSandboxes = new BrowserSandboxes(this);
+    this.toolBoxes = new ToolBoxes(this);
   }
 
   /** The ceiling and what is against it; `owner` defaults to the caller's own. */
@@ -149,7 +186,7 @@ export class Kloudlite {
       signal: ms === null ? undefined : AbortSignal.timeout(ms),
     });
     const raw = await resp.text();
-    if (!resp.ok) throw new ApiError(resp.status, errorText(raw));
+    if (!resp.ok) throw apiError(resp.status, raw);
     return { body: o.text ? raw : raw ? JSON.parse(raw) : null, headers: resp.headers };
   }
 
@@ -512,7 +549,7 @@ export class Ide {
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     const raw = await resp.text();
-    if (!resp.ok) throw new ApiError(resp.status, errorText(raw));
+    if (!resp.ok) throw apiError(resp.status, raw);
     return (raw ? JSON.parse(raw) : null) as T;
   }
 }
@@ -1284,6 +1321,51 @@ export class McpServers {
   }
 }
 
+/** Where a browser action acts: a `ref` from the latest snapshot, visible `text` (`nth` 0-based, `exact` whole-name), or a viewport point. */
+export type BrowserTarget = ({ ref: string } | { text: string; nth?: number; exact?: boolean } | { x: number; y: number }) & { tab?: string };
+
+export interface ClickOptions {
+  target: BrowserTarget;
+  button?: "left" | "right" | "middle";
+  count?: number;
+  modifiers?: ("Alt" | "Control" | "Meta" | "Shift")[];
+}
+
+/** What a click changed: the URL (`navigated`), a tab it opened (now active), a dialog it opened. */
+export interface ClickResult {
+  url?: string;
+  navigated?: boolean;
+  opened_tab?: unknown;
+  dialog?: unknown;
+  message?: string;
+  [k: string]: unknown;
+}
+
+export interface SnapshotResult {
+  tab: string;
+  url: string;
+  title: string;
+  tree: string;
+  refs: number;
+  truncated: boolean;
+  /** Pass as `offset` for the next page of lines. */
+  next_offset?: number;
+  /** Why the page looks like a challenge (captcha): only a person may go on; see `askHuman`. */
+  challenge?: string;
+  hint?: string;
+}
+
+export interface AskHumanResult {
+  state: "handed_back" | "waiting" | "timed_out";
+  handedBack: boolean;
+  controller?: unknown;
+  remaining_secs?: number;
+  hint?: string;
+}
+
+/** One `ask_human` call is held up to 50 s by the service; the client waits past that. */
+const ASK_HUMAN_CALL_MS = 70_000;
+
 /** A browser sandbox: `"name"`, `"team/name"`, or its id (`bs-…`). */
 export interface BrowserSandboxRef {
   sandbox: string;
@@ -1351,6 +1433,97 @@ export class BrowserSandboxes {
     return this.at<T>("POST", sandbox, "/actions", { ...args, action });
   }
 
+  /** The page as an accessibility tree with refs; `scope` (a ref or text) narrows it, `offset` (lines) pages on from `next_offset`. */
+  snapshot({ sandbox, tab, scope, maxChars, interactiveOnly, offset }: BrowserSandboxRef & {
+    tab?: string; scope?: string; maxChars?: number; interactiveOnly?: boolean; offset?: number;
+  }) {
+    return this.act<SnapshotResult>({ sandbox, action: "snapshot", args: { tab, scope, max_chars: maxChars, interactive_only: interactiveOnly, offset } });
+  }
+
+  click({ sandbox, target, button, count, modifiers }: BrowserSandboxRef & ClickOptions) {
+    return this.act<ClickResult>({ sandbox, action: "click", args: { ...target, button, count, modifiers } });
+  }
+
+  dblclick({ sandbox, target, button, modifiers }: BrowserSandboxRef & Omit<ClickOptions, "count">) {
+    return this.act<ClickResult>({ sandbox, action: "dblclick", args: { ...target, button, modifiers } });
+  }
+
+  /** Drag `target` onto `to` (a target) or the point `toX`/`toY`. */
+  drag({ sandbox, target, to, toX, toY }: BrowserSandboxRef & { target: BrowserTarget; to?: BrowserTarget; toX?: number; toY?: number }) {
+    return this.act({ sandbox, action: "drag", args: { ...target, to, to_x: toX, to_y: toY } });
+  }
+
+  hover({ sandbox, target }: BrowserSandboxRef & { target: BrowserTarget }) {
+    return this.act({ sandbox, action: "hover", args: { ...target } });
+  }
+
+  focus({ sandbox, target }: BrowserSandboxRef & { target: BrowserTarget }) {
+    return this.act({ sandbox, action: "focus", args: { ...target } });
+  }
+
+  /** Type `value` into `target`; `submit` presses Enter after. */
+  type({ sandbox, target, value, submit }: BrowserSandboxRef & { target: BrowserTarget; value: string; submit?: boolean }) {
+    return this.act({ sandbox, action: "type", args: { ...target, value, submit } });
+  }
+
+  select({ sandbox, target, value }: BrowserSandboxRef & { target: BrowserTarget; value: string }) {
+    return this.act({ sandbox, action: "select", args: { ...target, value } });
+  }
+
+  /** Put a file into a file input: `path` in the sandbox's files area, or `name` with `contentB64`. */
+  upload({ sandbox, target, path, name, contentB64 }: BrowserSandboxRef & { target: BrowserTarget; path?: string; name?: string; contentB64?: string }) {
+    return this.act({ sandbox, action: "upload", args: { ...target, path, name, content_b64: contentB64 } });
+  }
+
+  /** No target: the page; a target alone: into view; `direction` with `amount` (CSS px) wheels at the target or the viewport. */
+  scroll({ sandbox, target, direction, amount }: BrowserSandboxRef & { target?: BrowserTarget; direction?: "up" | "down" | "left" | "right"; amount?: number }) {
+    return this.act({ sandbox, action: "scroll", args: { ...target, direction, amount } });
+  }
+
+  /** `innerText` of `target`, the page, or a downloaded `file`. */
+  readText({ sandbox, target, maxChars, file }: BrowserSandboxRef & { target?: BrowserTarget; maxChars?: number; file?: string }) {
+    return this.act<{ text: string; chars: number; truncated: boolean }>({ sandbox, action: "read_text", args: { ...target, max_chars: maxChars, file } });
+  }
+
+  /** Wait for one of `text`, `selector`, `url` (contains), `ref` or `idle`; `gone` waits for it to go away. */
+  waitFor({ sandbox, text, selector, url, ref, idle, gone, timeoutMs, tab }: BrowserSandboxRef & {
+    text?: string; selector?: string; url?: string; ref?: string; idle?: boolean; gone?: boolean; timeoutMs?: number; tab?: string;
+  }) {
+    return this.act({ sandbox, action: "wait_for", args: { text, selector, url, ref, idle, gone, timeout_ms: timeoutMs, tab } });
+  }
+
+  /** Answer the tab's open JS dialog. */
+  dialog({ sandbox, accept, promptText, tab }: BrowserSandboxRef & { accept: boolean; promptText?: string; tab?: string }) {
+    return this.act({ sandbox, action: "dialog", args: { accept, prompt_text: promptText, tab } });
+  }
+
+  switchTab({ sandbox, tab }: BrowserSandboxRef & { tab: string }) {
+    return this.act({ sandbox, action: "switch_tab", args: { tab } });
+  }
+
+  /** Play, pause, seek (to `time` seconds), mute or unmute a `<video>`/`<audio>`. */
+  media({ sandbox, target, op, time }: BrowserSandboxRef & { target: BrowserTarget; op: "play" | "pause" | "seek" | "mute" | "unmute"; time?: number }) {
+    return this.act({ sandbox, action: "media", args: { ...target, op, time } });
+  }
+
+  /** Finished downloads (`files`) and those still running (`in_progress`). */
+  downloads({ sandbox }: BrowserSandboxRef) {
+    return this.act<{ files: unknown[]; in_progress: unknown[] }>({ sandbox, action: "downloads" });
+  }
+
+  /**
+   * Ask a person to take over (a captcha, a login) and wait until they hand back or `waitSecs` runs out. The service holds
+   * each call up to 50 s and answers `waiting`; this calls again (the same ask) until the state is not `waiting`.
+   */
+  async askHuman({ sandbox, reason, waitSecs }: BrowserSandboxRef & { reason: string; waitSecs?: number }): Promise<AskHumanResult> {
+    const [owner, name] = owned(sandbox);
+    for (;;) {
+      const { body } = await this.c[RAW]("POST", `/v1/browser-sandboxes/${seg(name)}/actions`, { action: "ask_human", reason, wait_secs: waitSecs }, { owner }, { timeoutMs: ASK_HUMAN_CALL_MS });
+      const r = body as AskHumanResult;
+      if (r.state !== "waiting") return r;
+    }
+  }
+
   /** `"take"`: a person takes control from the agent; `"release"` hands it back. */
   control({ sandbox, action }: BrowserSandboxRef & { action: "take" | "release" }) {
     return this.at("POST", sandbox, "/control", { action });
@@ -1372,6 +1545,228 @@ export class BrowserSandboxes {
   private at<T = unknown>(method: string, sandbox: string, tail = "", body?: unknown) {
     const [owner, name] = owned(sandbox);
     return this.c.request<T>(method, `/v1/browser-sandboxes/${seg(name)}${tail}`, body, { owner });
+  }
+}
+
+/** A tool box: `"name"`, `"team/name"`, or its id (`tb-…`). */
+export interface ToolBoxRef {
+  box: string;
+}
+
+export type DoorMode = "control" | "view";
+
+/** `POST …/door`: the box's service at `url`, `token` its bearer until `expires_at` (unix seconds). */
+export interface ToolBoxDoor {
+  url: string;
+  token: string;
+  expires_at: number;
+  mode: DoorMode;
+  embed_url?: string;
+}
+
+/** An action's answer: the engine's text, and each PNG it wrote (`png` base64 when at most 8 MiB, else the path only). */
+export interface ActResult {
+  text: string;
+  images: { path: string; bytes: number; png?: string }[];
+}
+
+/** `export`'s answer: the files it wrote, relative to the box's `files/` (as `download` and `read` take them). */
+export interface ExportResult extends ActResult {
+  paths: string[];
+}
+
+export type FormaView = "quad" | "front" | "back" | "right" | "left" | "top" | "iso";
+
+/**
+ * Messages the embedded viewer (`embedUrl`) posts to its parent page: `ready` once it shows the box, then one `event` per
+ * action the box runs.
+ */
+export type ToolBoxEmbedMessage =
+  | { type: "kode:toolbox:ready" }
+  | { type: "kode:toolbox:event"; seq: number; action: string; ok: boolean; summary: string };
+
+/** The most one `read` answers (the guest's `ACTION_OUTPUT_INLINE_MAX`); `download` reads in chunks of it. */
+export const TOOLBOX_READ_MAX = 1024 * 1024;
+/** Above the longest action timeout (30 min). */
+const TOOLBOX_ACT_MS = 1_830_000;
+
+/**
+ * Tool boxes, over `/v1/tool-boxes`: one engine of a KIND (phase 1: `forma`, 3D modeling) in a VM of its own, with state
+ * that outlives stop and start. Actions go through the box's door: `POST /door`, then `POST {url}/act/{action}`. A writing
+ * action needs a `control` door, which only the box's one agent gets (403 `NOT_CONTROLLER` for anyone else).
+ */
+export class ToolBoxes {
+  constructor(private readonly c: Kloudlite) {}
+
+  /** The catalog: each kind's id, classes and whole manifest (actions with input schemas). */
+  kinds() {
+    return this.c.request<unknown[]>("GET", "/v1/tool-kinds");
+  }
+
+  /** 201 with the box; it starts running unless `running` is false. `fromBox` (with `fromSnapshot`, else its newest) clones. */
+  create({ box, kind, class: klass, sizeGb, running, idleStopMinutes, fromBox, fromSnapshot }: ToolBoxRef & {
+    kind: string;
+    class?: string;
+    sizeGb?: number;
+    running?: boolean;
+    idleStopMinutes?: number;
+    fromBox?: string;
+    fromSnapshot?: string | number;
+  }) {
+    const [team, name] = owned(box);
+    return this.c.request("POST", "/v1/tool-boxes", {
+      name, kind, team, class: klass, sizeGb, running, idleStopMinutes,
+      from: fromBox ? { box: fromBox, snapshot: fromSnapshot } : undefined,
+    });
+  }
+
+  list({ team, kind }: { team?: string; kind?: string } = {}) {
+    return this.c.request<unknown[]>("GET", "/v1/tool-boxes", undefined, { team, kind });
+  }
+
+  get({ box }: ToolBoxRef) {
+    return this.at("GET", box);
+  }
+
+  /** 202; its disk and snapshots go with it. The owner or a team admin only. */
+  delete({ box }: ToolBoxRef) {
+    return this.at("DELETE", box);
+  }
+
+  /** 409 `RUNNING_LIMIT` past 2 running per owner. */
+  start({ box }: ToolBoxRef) {
+    return this.at("POST", box, "/start");
+  }
+
+  stop({ box }: ToolBoxRef) {
+    return this.at("POST", box, "/stop");
+  }
+
+  /** A class or size applies at the next start; a size only grows. */
+  patch({ box, idleStopMinutes, class: klass, sizeGb }: ToolBoxRef & { idleStopMinutes?: number; class?: string; sizeGb?: number }) {
+    return this.at("PATCH", box, "", { idleStopMinutes, class: klass, sizeGb });
+  }
+
+  /** Give control to `agent` (`token:<id16>` or `netgroup:<name>`); `null` frees it for the next agent that opens a control door. */
+  handoff({ box, agent }: ToolBoxRef & { agent: string | null }) {
+    return this.at("POST", box, "/handoff", { agent });
+  }
+
+  /** Move a stopped box to its kind's newest version (empties the journal). */
+  upgrade({ box }: ToolBoxRef) {
+    return this.at("POST", box, "/upgrade");
+  }
+
+  door({ box, mode }: ToolBoxRef & { mode: DoorMode }) {
+    return this.at<ToolBoxDoor>("POST", box, "/door", { mode });
+  }
+
+  /**
+   * An iframe-able live viewer of the box at the gateway (the token is in the URL fragment). It posts
+   * {@link ToolBoxEmbedMessage}s to the parent page.
+   */
+  async embedUrl({ box, mode = "view", ttlSecs }: ToolBoxRef & { mode?: DoorMode; ttlSecs?: number }): Promise<string> {
+    const d = await this.at<ToolBoxDoor>("POST", box, "/door", { mode, embed: true, ttlSecs });
+    if (!d.embed_url) throw new Error("the door answer carried no embed_url");
+    return d.embed_url;
+  }
+
+  /** Run one action of the box's kind (or a built-in) through a control door; `input` is checked against its schema. */
+  act<T = ActResult>({ box, action, input = {} }: ToolBoxRef & { action: string; input?: ToolArgs }): Promise<T> {
+    return this.through<T>(box, "control", "POST", `/act/${seg(action)}`, input);
+  }
+
+  /** Forma: run Forma code against the scene; `out` paths are built, rendered and exported in the same call. */
+  eval({ box, ...input }: ToolBoxRef & { code: string; strict?: boolean; out?: string[]; part?: string; scene?: boolean; size?: number; view?: FormaView }) {
+    return this.act({ box, action: "eval", input });
+  }
+
+  /** Forma: read the scene (invariants), one `part`, `lint`, or a language `topic`; writes nothing. */
+  inspect({ box, ...input }: ToolBoxRef & { topic?: string; part?: string; lint?: boolean }) {
+    return this.act({ box, action: "inspect", input });
+  }
+
+  /** Forma: scene checkpoints: `checkpoint`/`rollback` a `tag`, `undo`, or `reset` (also empties the journal). */
+  tx({ box, ...input }: ToolBoxRef & { action: "checkpoint" | "rollback" | "undo" | "reset"; tag?: string }) {
+    return this.act({ box, action: "tx", input });
+  }
+
+  /** Forma: write the scene (or one `part`) to `path` or `paths` (.glb .step .stl .3mf .obj .svg .png); answers the paths written. */
+  async export({ box, ...input }: ToolBoxRef & { path?: string; paths?: string[]; part?: string; scene?: boolean; size?: number; view?: FormaView }): Promise<ExportResult> {
+    const r = await this.act({ box, action: "export", input });
+    return { ...r, paths: input.paths ?? (input.path ? [input.path] : []) };
+  }
+
+  /** The entries of a directory under `files/` (the root by default). */
+  files({ box, path }: ToolBoxRef & { path?: string }) {
+    return this.through<{ files: { name: string; dir: boolean; size: number }[] }>(box, "view", "POST", "/act/files", { path });
+  }
+
+  /** At most `length` (≤ 1 MiB) bytes of a file from `offset`: `text` when UTF-8, else `base64`. */
+  read({ box, path, offset, length }: ToolBoxRef & { path: string; offset?: number; length?: number }) {
+    return this.through<{ text?: string; base64?: string }>(box, "view", "POST", "/act/read", { path, offset, length });
+  }
+
+  /** Write text (at most 1 MiB) to a file under `files/`. */
+  write({ box, path, content }: ToolBoxRef & { path: string; content: string }) {
+    return this.through<{ written: string }>(box, "control", "POST", "/act/write", { path, content });
+  }
+
+  /** The kind's manifest, the engine's own descriptions and the built-ins. */
+  describe({ box }: ToolBoxRef) {
+    return this.through(box, "view", "GET", "/describe");
+  }
+
+  /** A whole file's bytes, read through `read` 1 MiB at a time over one view door. */
+  async download({ box, path }: ToolBoxRef & { path: string }): Promise<Uint8Array> {
+    const d = await this.door({ box, mode: "view" });
+    const ide = new Ide({ url: d.url, token: d.token });
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const r = await ide.http<{ text?: string; base64?: string }>("POST", "/act/read", { path, offset: size, length: TOOLBOX_READ_MAX });
+      const b = r.base64 !== undefined ? Uint8Array.from(atob(r.base64), (ch) => ch.charCodeAt(0)) : new TextEncoder().encode(r.text ?? "");
+      parts.push(b);
+      size += b.length;
+      if (b.length < TOOLBOX_READ_MAX) break;
+    }
+    const out = new Uint8Array(size);
+    let at = 0;
+    for (const p of parts) {
+      out.set(p, at);
+      at += p.length;
+    }
+    return out;
+  }
+
+  /** The box's recent actions (the last 200), read through the api. */
+  history({ box }: ToolBoxRef) {
+    return this.at<unknown[]>("GET", box, "/history");
+  }
+
+  /** Newest first. */
+  snapshots({ box }: ToolBoxRef) {
+    return this.at<unknown[]>("GET", box, "/snapshots");
+  }
+
+  /** 202 `{snapshot, version}`; a running box is 409: stop it first. */
+  takeSnapshot({ box, message }: ToolBoxRef & { message?: string }) {
+    return this.at<{ snapshot: string; version: number }>("POST", box, "/snapshots", { message });
+  }
+
+  /** A stopped box's disk goes back to `snapshot` (a version or an id) before its next start. */
+  restore({ box, snapshot }: ToolBoxRef & { snapshot: string | number }) {
+    return this.at("POST", box, "/restore", { from: snapshot });
+  }
+
+  private async through<T>(box: string, mode: DoorMode, method: string, path: string, body?: ToolArgs): Promise<T> {
+    const d = await this.door({ box, mode });
+    return new Ide({ url: d.url, token: d.token, timeoutMs: TOOLBOX_ACT_MS }).http<T>(method, path, body);
+  }
+
+  private at<T = unknown>(method: string, box: string, tail = "", body?: unknown) {
+    const [owner, name] = owned(box);
+    return this.c.request<T>(method, `/v1/tool-boxes/${seg(name)}${tail}`, body, { owner });
   }
 }
 
@@ -1875,13 +2270,18 @@ export class Run {
 }
 
 /** The server answers errors as `{"error": …}` or plain text; take either. */
-function errorText(raw: string): string {
+/** The error of a non-2xx answer: `{code, message|error, hint?}`, `{error}`, or plain text. */
+function apiError(status: number, raw: string): ApiError {
   const text = raw.trim();
   try {
-    const parsed = JSON.parse(text);
-    if (parsed && typeof parsed === "object" && "error" in parsed) return String(parsed.error);
+    const p = JSON.parse(text);
+    if (p && typeof p === "object" && ("error" in p || "code" in p || "message" in p)) {
+      const code = typeof p.code === "string" ? p.code : undefined;
+      const hint = typeof p.hint === "string" ? p.hint : code ? ERROR_HINTS[code as ErrorCode] : undefined;
+      return new ApiError(status, String(p.message ?? p.error ?? code), code, hint);
+    }
   } catch {
     // plain text
   }
-  return text || "request failed";
+  return new ApiError(status, text || "request failed");
 }

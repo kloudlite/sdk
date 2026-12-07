@@ -1,0 +1,131 @@
+# Run: ruby test_kloudlite.rb (Ruby 3.0+). A fake api and box door on 127.0.0.1.
+require "minitest/autorun"
+require "socket"
+require "json"
+require_relative "kloudlite"
+
+class FakeServer
+  attr_reader :seen, :base
+
+  # The block gets one request {method, path, auth, body} and answers [status, object].
+  def initialize(&handler)
+    @seen = []
+    @server = TCPServer.new("127.0.0.1", 0)
+    @base = "http://127.0.0.1:#{@server.addr[1]}"
+    @thread = Thread.new do
+      loop do
+        sock = @server.accept
+        Thread.new(sock) { |c| serve(c, handler) }
+      end
+    rescue IOError, Errno::EBADF
+      nil
+    end
+  end
+
+  def close
+    @server.close
+    @thread.join
+  end
+
+  private
+
+  def serve(sock, handler)
+    method, path = sock.gets.split
+    headers = {}
+    while (line = sock.gets) && line != "\r\n"
+      k, v = line.split(": ", 2)
+      headers[k.downcase] = v.strip
+    end
+    raw = (n = headers["content-length"].to_i) > 0 ? sock.read(n) : ""
+    s = { method: method, path: path, auth: headers["authorization"], body: raw.empty? ? nil : JSON.parse(raw) }
+    @seen << s
+    status, out = handler.call(s)
+    data = out.nil? ? "" : JSON.generate(out)
+    sock.write "HTTP/1.1 #{status} X\r\nContent-Type: application/json\r\nContent-Length: #{data.bytesize}\r\nConnection: close\r\n\r\n#{data}"
+  ensure
+    sock.close
+  end
+end
+
+class KloudliteTest < Minitest::Test
+  def fake(&handler)
+    @f = FakeServer.new(&handler)
+    @kl = Kloudlite::Client.new(base_url: @f.base, token: "t0")
+    @f
+  end
+
+  def teardown = @f&.close
+
+  def test_act_opens_a_control_door_then_posts_to_url_act_action
+    f = fake do |s|
+      case s[:path]
+      when "/v1/tool-boxes/cad/door?owner=acme" then [200, { url: "#{f.base}/toolbox/tb-1", token: "door", mode: s[:body]["mode"] }]
+      when "/toolbox/tb-1/act/eval" then [200, { text: "ok", images: [{ path: "a.png", bytes: 3, png: "AAAA" }] }]
+      else [404, { error: "no" }]
+      end
+    end
+    r = @kl.tool_boxes.eval(box: "acme/cad", code: "cube(1)", out: ["a.png"])
+    assert_equal "AAAA", r["images"][0]["png"]
+    assert_equal({ "mode" => "control" }, f.seen[0][:body])
+    assert_equal "Bearer door", f.seen[1][:auth]
+    assert_equal({ "code" => "cube(1)", "out" => ["a.png"] }, f.seen[1][:body])
+  end
+
+  def test_export_answers_paths_and_download_reads_1mib_chunks
+    big = "x" * (1024 * 1024)
+    f = fake do |s|
+      if s[:path].end_with?("/door") then [200, { url: "#{f.base}/tb", token: "d", mode: s[:body]["mode"] }]
+      elsif s[:path] == "/tb/act/export" then [200, { text: "wrote 1", images: [] }]
+      elsif s[:path] == "/tb/act/read"
+        [200, s[:body]["offset"] == 0 ? { text: big } : { base64: ["\xff\x01".b].pack("m0") }]
+      else [404, {}]
+      end
+    end
+    e = @kl.tool_boxes.export(box: "cad", path: "out/plate.step")
+    assert_equal ["out/plate.step"], e["paths"]
+    bytes = @kl.tool_boxes.download(box: "cad", path: "out/plate.step")
+    assert_equal 1024 * 1024 + 2, bytes.bytesize
+    assert_equal 0xff, bytes.getbyte(1024 * 1024)
+    reads = f.seen.select { |s| s[:path] == "/tb/act/read" }
+    assert_equal [[0, 1_048_576], [1_048_576, 1_048_576]], reads.map { |s| [s[:body]["offset"], s[:body]["length"]] }
+    assert_equal "view", f.seen.select { |s| s[:path].end_with?("/door") }.last[:body]["mode"]
+  end
+
+  def test_embed_url_asks_for_an_embed_door
+    f = fake { [200, { url: "u", token: "t", mode: "view", embed_url: "https://gw/toolbox/tb-1/embed#t" }] }
+    assert_equal "https://gw/toolbox/tb-1/embed#t", @kl.tool_boxes.embed_url(box: "cad", ttl_secs: 600)
+    assert_equal({ "mode" => "view", "embed" => true, "ttlSecs" => 600 }, f.seen[0][:body])
+  end
+
+  def test_lifecycle_routes_and_a_coded_refusal_carry_code_and_hint
+    f = fake { |s| s[:path].start_with?("/v1/tool-boxes/cad/start") ? [409, { code: "RUNNING_LIMIT", message: "too many" }] : [201, {}] }
+    @kl.tool_boxes.create(box: "cad", kind: "forma", running: false)
+    assert_equal({ "name" => "cad", "kind" => "forma", "running" => false }, f.seen[0][:body])
+    @kl.tool_boxes.handoff(box: "cad", agent: nil)
+    assert_equal ["/v1/tool-boxes/cad/handoff", { "agent" => nil }], [f.seen[1][:path], f.seen[1][:body]]
+    err = assert_raises(Kloudlite::ApiError) { @kl.tool_boxes.start(box: "cad") }
+    assert_equal 409, err.status
+    assert_equal "RUNNING_LIMIT", err.code
+    assert_match(/stop another/, err.hint)
+  end
+
+  def test_browser_targets_flatten_type_sends_value_and_a_server_hint_wins
+    f = fake { |s| s[:body]["action"] == "click" ? [400, { code: "AMBIGUOUS", message: "3 match", hint: "add nth" }] : [200, { ok: true }] }
+    @kl.browser_sandboxes.type(sandbox: "b", target: { text: "Message", nth: 1 }, value: "hi")
+    assert_equal({ "text" => "Message", "nth" => 1, "value" => "hi", "action" => "type" }, f.seen[0][:body])
+    @kl.browser_sandboxes.snapshot(sandbox: "b", max_chars: 2000, interactive_only: true, offset: 40)
+    assert_equal({ "max_chars" => 2000, "interactive_only" => true, "offset" => 40, "action" => "snapshot" }, f.seen[1][:body])
+    err = assert_raises(Kloudlite::ApiError) { @kl.browser_sandboxes.click(sandbox: "b", target: { x: 1, y: 2 }) }
+    assert_equal "AMBIGUOUS", err.code
+    assert_equal "add nth", err.hint
+  end
+
+  def test_ask_human_calls_again_while_the_state_is_waiting
+    n = 0
+    f = fake { [200, (n += 1) < 3 ? { state: "waiting", handedBack: false, remaining_secs: 10 } : { state: "handed_back", handedBack: true, controller: "agent" }] }
+    r = @kl.browser_sandboxes.ask_human(sandbox: "b", reason: "captcha", wait_secs: 300)
+    assert_equal "handed_back", r["state"]
+    assert_equal 3, f.seen.length
+    assert_equal({ "action" => "ask_human", "reason" => "captcha", "wait_secs" => 300 }, f.seen[0][:body])
+  end
+end

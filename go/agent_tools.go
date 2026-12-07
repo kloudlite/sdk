@@ -7,8 +7,11 @@ package kloudlite
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 )
 
 // AgentSnapshot is what a snapshot of a static sandbox, code box or browser
@@ -617,4 +620,333 @@ func (s *BrowserSandboxes) obj(method, sandbox, tail string, body any) (map[stri
 	var out map[string]any
 	err := s.c.named(method, "/v1/browser-sandboxes/", sandbox, tail, body, &out)
 	return out, err
+}
+
+// Target is where a browser action acts: Ref (from the latest snapshot), Text
+// (visible text; Nth 0-based, Exact whole-name) or Point (a viewport point).
+// Tab picks a tab other than the active one. It is flattened into the action's args.
+type Target struct {
+	Ref   string
+	Text  string
+	Nth   *int64
+	Exact bool
+	Point *Point
+	Tab   string
+}
+
+// Point is a viewport position in CSS pixels.
+type Point struct{ X, Y float64 }
+
+func (t Target) args() map[string]any {
+	a := map[string]any{}
+	set(a, "ref", t.Ref)
+	set(a, "text", t.Text)
+	set(a, "tab", t.Tab)
+	if t.Nth != nil {
+		a["nth"] = *t.Nth
+	}
+	if t.Exact {
+		a["exact"] = true
+	}
+	if t.Point != nil {
+		a["x"], a["y"] = t.Point.X, t.Point.Y
+	}
+	return a
+}
+
+// set puts a non-zero v under k.
+func set[T comparable](a map[string]any, k string, v T) {
+	var zero T
+	if v != zero {
+		a[k] = v
+	}
+}
+
+// BrowserSnapshot reads the page as an accessibility tree with refs. Scope (a
+// ref or text) narrows it; Offset (lines) pages on from the answer's
+// next_offset. The answer carries tab, url, title, tree, refs, truncated,
+// next_offset and, on a captcha-like page, challenge (see AskHuman).
+type BrowserSnapshot struct {
+	Sandbox         string
+	Tab             string
+	Scope           string
+	MaxChars        int64
+	InteractiveOnly bool
+	Offset          int64
+}
+
+func (s *BrowserSandboxes) Snapshot(req BrowserSnapshot) (map[string]any, error) {
+	a := map[string]any{}
+	set(a, "tab", req.Tab)
+	set(a, "scope", req.Scope)
+	set(a, "max_chars", req.MaxChars)
+	set(a, "interactive_only", req.InteractiveOnly)
+	set(a, "offset", req.Offset)
+	return s.actMap(req.Sandbox, "snapshot", a)
+}
+
+// BrowserClick is a click or double click. Button is left, right or middle;
+// Modifiers are Alt, Control, Meta, Shift. The answer says what it changed:
+// url, navigated, opened_tab, dialog, message.
+type BrowserClick struct {
+	Sandbox   string
+	Target    Target
+	Button    string
+	Count     int64 // click only
+	Modifiers []string
+}
+
+func (s *BrowserSandboxes) Click(req BrowserClick) (map[string]any, error) {
+	return s.click("click", req)
+}
+
+func (s *BrowserSandboxes) Dblclick(req BrowserClick) (map[string]any, error) {
+	req.Count = 0
+	return s.click("dblclick", req)
+}
+
+func (s *BrowserSandboxes) click(action string, req BrowserClick) (map[string]any, error) {
+	a := req.Target.args()
+	set(a, "button", req.Button)
+	set(a, "count", req.Count)
+	if len(req.Modifiers) > 0 {
+		a["modifiers"] = req.Modifiers
+	}
+	return s.actMap(req.Sandbox, action, a)
+}
+
+// BrowserDrag drags Target onto To, or onto the point ToX/ToY.
+type BrowserDrag struct {
+	Sandbox  string
+	Target   Target
+	To       *Target
+	ToX, ToY *float64
+}
+
+func (s *BrowserSandboxes) Drag(req BrowserDrag) (map[string]any, error) {
+	a := req.Target.args()
+	if req.To != nil {
+		a["to"] = req.To.args()
+	}
+	if req.ToX != nil {
+		a["to_x"] = *req.ToX
+	}
+	if req.ToY != nil {
+		a["to_y"] = *req.ToY
+	}
+	return s.actMap(req.Sandbox, "drag", a)
+}
+
+// BrowserTarget is an action on one Target.
+type BrowserTarget struct {
+	Sandbox string
+	Target  Target
+}
+
+func (s *BrowserSandboxes) Hover(req BrowserTarget) (map[string]any, error) {
+	return s.actMap(req.Sandbox, "hover", req.Target.args())
+}
+
+func (s *BrowserSandboxes) Focus(req BrowserTarget) (map[string]any, error) {
+	return s.actMap(req.Sandbox, "focus", req.Target.args())
+}
+
+// BrowserType types Value into Target; Submit presses Enter after. Select
+// takes the same fields and picks the option Value.
+type BrowserType struct {
+	Sandbox string
+	Target  Target
+	Value   string
+	Submit  bool
+}
+
+func (s *BrowserSandboxes) Type(req BrowserType) (map[string]any, error) {
+	a := req.Target.args()
+	a["value"] = req.Value
+	set(a, "submit", req.Submit)
+	return s.actMap(req.Sandbox, "type", a)
+}
+
+func (s *BrowserSandboxes) Select(req BrowserType) (map[string]any, error) {
+	a := req.Target.args()
+	a["value"] = req.Value
+	return s.actMap(req.Sandbox, "select", a)
+}
+
+// BrowserUpload puts a file into a file input: Path in the sandbox's files
+// area, or Name with ContentB64.
+type BrowserUpload struct {
+	Sandbox    string
+	Target     Target
+	Path       string
+	Name       string
+	ContentB64 string
+}
+
+func (s *BrowserSandboxes) Upload(req BrowserUpload) (map[string]any, error) {
+	a := req.Target.args()
+	set(a, "path", req.Path)
+	set(a, "name", req.Name)
+	set(a, "content_b64", req.ContentB64)
+	return s.actMap(req.Sandbox, "upload", a)
+}
+
+// BrowserScroll: no Target scrolls the page; a Target alone brings it into
+// view; Direction (up, down, left, right) with Amount (CSS px) wheels at the
+// target or the viewport. Target is a pointer so "none" is possible.
+type BrowserScroll struct {
+	Sandbox   string
+	Target    *Target
+	Direction string
+	Amount    int64
+}
+
+func (s *BrowserSandboxes) Scroll(req BrowserScroll) (map[string]any, error) {
+	a := map[string]any{}
+	if req.Target != nil {
+		a = req.Target.args()
+	}
+	set(a, "direction", req.Direction)
+	set(a, "amount", req.Amount)
+	return s.actMap(req.Sandbox, "scroll", a)
+}
+
+// BrowserReadText reads innerText of Target, the page, or a downloaded File.
+// The answer is {text, chars, truncated}.
+type BrowserReadText struct {
+	Sandbox  string
+	Target   *Target
+	MaxChars int64
+	File     string
+}
+
+func (s *BrowserSandboxes) ReadText(req BrowserReadText) (map[string]any, error) {
+	a := map[string]any{}
+	if req.Target != nil {
+		a = req.Target.args()
+	}
+	set(a, "max_chars", req.MaxChars)
+	set(a, "file", req.File)
+	return s.actMap(req.Sandbox, "read_text", a)
+}
+
+// BrowserWaitFor waits for one of Text, Selector, URL (contains), Ref or Idle;
+// Gone waits for it to go away.
+type BrowserWaitFor struct {
+	Sandbox   string
+	Text      string
+	Selector  string
+	URL       string
+	Ref       string
+	Idle      bool
+	Gone      bool
+	TimeoutMs int64
+	Tab       string
+}
+
+func (s *BrowserSandboxes) WaitFor(req BrowserWaitFor) (map[string]any, error) {
+	a := map[string]any{}
+	set(a, "text", req.Text)
+	set(a, "selector", req.Selector)
+	set(a, "url", req.URL)
+	set(a, "ref", req.Ref)
+	set(a, "idle", req.Idle)
+	set(a, "gone", req.Gone)
+	set(a, "timeout_ms", req.TimeoutMs)
+	set(a, "tab", req.Tab)
+	return s.actMap(req.Sandbox, "wait_for", a)
+}
+
+// BrowserDialog answers the tab's open JS dialog.
+type BrowserDialog struct {
+	Sandbox    string
+	Accept     bool
+	PromptText string
+	Tab        string
+}
+
+func (s *BrowserSandboxes) Dialog(req BrowserDialog) (map[string]any, error) {
+	a := map[string]any{"accept": req.Accept}
+	set(a, "prompt_text", req.PromptText)
+	set(a, "tab", req.Tab)
+	return s.actMap(req.Sandbox, "dialog", a)
+}
+
+func (s *BrowserSandboxes) SwitchTab(sandbox, tab string) (map[string]any, error) {
+	return s.actMap(sandbox, "switch_tab", map[string]any{"tab": tab})
+}
+
+// BrowserMedia plays, pauses, seeks (to Time seconds), mutes or unmutes a
+// <video> or <audio>; Op is play, pause, seek, mute or unmute.
+type BrowserMedia struct {
+	Sandbox string
+	Target  Target
+	Op      string
+	Time    float64
+}
+
+func (s *BrowserSandboxes) Media(req BrowserMedia) (map[string]any, error) {
+	a := req.Target.args()
+	a["op"] = req.Op
+	set(a, "time", req.Time)
+	return s.actMap(req.Sandbox, "media", a)
+}
+
+// Downloads answers {files, in_progress}: finished downloads and those still running.
+func (s *BrowserSandboxes) Downloads(sandbox string) (map[string]any, error) {
+	return s.actMap(sandbox, "downloads", nil)
+}
+
+// AskHumanResult is what AskHuman answers: State is handed_back, waiting or
+// timed_out.
+type AskHumanResult struct {
+	State         string `json:"state"`
+	HandedBack    bool   `json:"handedBack"`
+	Controller    any    `json:"controller"`
+	RemainingSecs int64  `json:"remaining_secs"`
+	Hint          string `json:"hint"`
+}
+
+// AskHuman asks a person to take over (a captcha, a login) and waits until
+// they hand back or WaitSecs runs out.
+type AskHuman struct {
+	Sandbox  string
+	Reason   string
+	WaitSecs int64
+}
+
+const askHumanCall = 70 * time.Second // the service holds each call up to 50 s
+
+// AskHuman calls again (the same ask) while the state is waiting.
+func (s *BrowserSandboxes) AskHuman(req AskHuman) (*AskHumanResult, error) {
+	team, name, err := owned(req.Sandbox)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if team != "" {
+		q.Set("owner", team)
+	}
+	body := map[string]any{"action": "ask_human", "reason": req.Reason}
+	set(body, "wait_secs", req.WaitSecs)
+	hc := &http.Client{Timeout: askHumanCall}
+	for {
+		raw, _, err := s.c.do(hc, "POST", "/v1/browser-sandboxes/"+seg(name)+"/actions", q, body, "application/json")
+		if err != nil {
+			return nil, err
+		}
+		var r AskHumanResult
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, err
+		}
+		if r.State != "waiting" {
+			return &r, nil
+		}
+	}
+}
+
+func (s *BrowserSandboxes) actMap(sandbox, action string, args map[string]any) (map[string]any, error) {
+	out, err := s.Act(sandbox, action, args)
+	m, _ := out.(map[string]any)
+	return m, err
 }

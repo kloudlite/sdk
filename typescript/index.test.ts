@@ -1,0 +1,104 @@
+// Run: bun test ./index.test.ts (Node strips types only and index.ts uses parameter properties). A fake api and box door on 127.0.0.1.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { ApiError, Kloudlite } from "./index.ts";
+
+type Seen = { method: string; path: string; auth?: string; body: any };
+type Handler = (s: Seen) => [number, unknown];
+
+async function fake(handler: Handler) {
+  const seen: Seen[] = [];
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    let raw = "";
+    for await (const c of req) raw += c;
+    const s = { method: req.method!, path: req.url!, auth: req.headers.authorization, body: raw ? JSON.parse(raw) : undefined };
+    seen.push(s);
+    const [status, out] = handler(s);
+    res.writeHead(status, { "content-type": "application/json" }).end(out === undefined ? "" : JSON.stringify(out));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const kl = new Kloudlite({ baseUrl: base, token: "t0" });
+  return { kl, base, seen, close: () => server.close() };
+}
+
+test("act opens a control door, then posts the input to {url}/act/{action}", async () => {
+  let base = "";
+  const f = await fake((s) => {
+    if (s.path === "/v1/tool-boxes/cad/door?owner=acme") return [200, { url: `${base}/toolbox/tb-1`, token: "door", mode: s.body.mode }];
+    if (s.path === "/toolbox/tb-1/act/eval") return [200, { text: "ok", images: [{ path: "a.png", bytes: 3, png: "AAAA" }] }];
+    return [404, { error: "no" }];
+  });
+  base = f.base;
+  const r = await f.kl.toolBoxes.eval({ box: "acme/cad", code: "cube(1)", out: ["a.png"] });
+  assert.equal(r.images[0].png, "AAAA");
+  assert.deepEqual(f.seen[0].body, { mode: "control" });
+  assert.equal(f.seen[1].auth, "Bearer door");
+  assert.deepEqual(f.seen[1].body, { code: "cube(1)", out: ["a.png"] });
+  f.close();
+});
+
+test("export answers the paths it wrote; download reads them back 1 MiB at a time", async () => {
+  let base = "";
+  const big = "x".repeat(1024 * 1024);
+  const f = await fake((s) => {
+    if (s.path.endsWith("/door")) return [200, { url: `${base}/tb`, token: "d", mode: s.body.mode }];
+    if (s.path === "/tb/act/export") return [200, { text: "wrote 1", images: [] }];
+    if (s.path === "/tb/act/read") return [200, s.body.offset === 0 ? { text: big } : { base64: Buffer.from([0xff, 1]).toString("base64") }];
+    return [404, {}];
+  });
+  base = f.base;
+  const e = await f.kl.toolBoxes.export({ box: "cad", path: "out/plate.step" });
+  assert.deepEqual(e.paths, ["out/plate.step"]);
+  const bytes = await f.kl.toolBoxes.download({ box: "cad", path: "out/plate.step" });
+  assert.equal(bytes.length, 1024 * 1024 + 2);
+  assert.equal(bytes[1024 * 1024], 0xff);
+  const reads = f.seen.filter((s) => s.path === "/tb/act/read");
+  assert.deepEqual(reads.map((s) => [s.body.offset, s.body.length]), [[0, 1048576], [1048576, 1048576]]);
+  assert.equal(f.seen.filter((s) => s.path.endsWith("/door")).at(-1)!.body.mode, "view");
+  f.close();
+});
+
+test("embedUrl asks for an embed door and answers embed_url", async () => {
+  const f = await fake(() => [200, { url: "u", token: "t", mode: "view", embed_url: "https://gw/toolbox/tb-1/embed#t" }]);
+  assert.equal(await f.kl.toolBoxes.embedUrl({ box: "cad", ttlSecs: 600 }), "https://gw/toolbox/tb-1/embed#t");
+  assert.deepEqual(f.seen[0].body, { mode: "view", embed: true, ttlSecs: 600 });
+  f.close();
+});
+
+test("lifecycle routes and a coded refusal carry code and hint", async () => {
+  const f = await fake((s) => (s.path.startsWith("/v1/tool-boxes/cad/start") ? [409, { code: "RUNNING_LIMIT", message: "too many" }] : [201, {}]));
+  await f.kl.toolBoxes.create({ box: "cad", kind: "forma", running: false });
+  assert.deepEqual(f.seen[0].body, { name: "cad", kind: "forma", running: false });
+  await f.kl.toolBoxes.handoff({ box: "cad", agent: null });
+  assert.deepEqual([f.seen[1].path, f.seen[1].body], ["/v1/tool-boxes/cad/handoff", { agent: null }]);
+  const err = await f.kl.toolBoxes.start({ box: "cad" }).catch((e) => e);
+  assert.ok(err instanceof ApiError);
+  assert.equal(err.status, 409);
+  assert.equal(err.code, "RUNNING_LIMIT");
+  assert.match(err.hint!, /stop another/);
+  f.close();
+});
+
+test("browser targets flatten, type sends value, and a server hint wins", async () => {
+  const f = await fake((s) => (s.body?.action === "click" ? [400, { code: "AMBIGUOUS", message: "3 match", hint: "add nth" }] : [200, { ok: true }]));
+  await f.kl.browserSandboxes.type({ sandbox: "b", target: { text: "Message", nth: 1 }, value: "hi" });
+  assert.deepEqual(f.seen[0].body, { text: "Message", nth: 1, value: "hi", action: "type" });
+  await f.kl.browserSandboxes.snapshot({ sandbox: "b", maxChars: 2000, interactiveOnly: true, offset: 40 });
+  assert.deepEqual(f.seen[1].body, { max_chars: 2000, interactive_only: true, offset: 40, action: "snapshot" });
+  const err = await f.kl.browserSandboxes.click({ sandbox: "b", target: { x: 1, y: 2 } }).catch((e) => e);
+  assert.equal(err.code, "AMBIGUOUS");
+  assert.equal(err.hint, "add nth");
+  f.close();
+});
+
+test("askHuman calls again while the state is waiting", async () => {
+  let n = 0;
+  const f = await fake(() => [200, ++n < 3 ? { state: "waiting", handedBack: false, remaining_secs: 10 } : { state: "handed_back", handedBack: true, controller: "agent" }]);
+  const r = await f.kl.browserSandboxes.askHuman({ sandbox: "b", reason: "captcha", waitSecs: 300 });
+  assert.equal(r.state, "handed_back");
+  assert.equal(f.seen.length, 3);
+  assert.deepEqual(f.seen[0].body, { action: "ask_human", reason: "captcha", wait_secs: 300 });
+  f.close();
+});

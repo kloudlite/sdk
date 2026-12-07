@@ -50,7 +50,7 @@ import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
 public class Kloudlite {
-    public static final String VERSION = "0.7.0";
+    public static final String VERSION = "0.8.0";
     static final String NO_LOGIN = "no Kloudlite login: pass token(), set KLOUDLITE_TOKEN, or run kloudlite login";
 
     static {
@@ -60,17 +60,52 @@ public class Kloudlite {
         }
     }
 
-    /** A non-2xx answer: {@code status} is the HTTP code, {@code message} the server's text. */
+    /**
+     * A non-2xx answer: {@code status} is the HTTP code, {@code message} the server's text;
+     * {@code code} and {@code hint} are set when the server answered {@code {code, message, hint?}}
+     * (the hint falls back to {@link #ERROR_HINTS}). Both are null otherwise.
+     */
     public static class ApiException extends IOException {
         public final int status;
         public final String message;
+        public final String code;
+        public final String hint;
 
         public ApiException(int status, String message) {
-            super(status + ": " + message);
+            this(status, message, null, null);
+        }
+
+        public ApiException(int status, String message, String code, String hint) {
+            super(status + ": " + message + (code == null ? "" : " [" + code + "]"));
             this.status = status;
             this.message = message;
+            this.code = code;
+            this.hint = hint;
         }
     }
+
+    /** What to do about each code of a tool box or browser sandbox, when the server sends no {@code hint}. */
+    public static final Map<String, String> ERROR_HINTS = Map.ofEntries(
+        Map.entry("STOPPED", "start the box, then repeat the action; nothing starts one implicitly"),
+        Map.entry("RUNNING_LIMIT", "stop another running box first, or create this one with running: false"),
+        Map.entry("NO_CAPACITY", "no capacity right now; retry in a little while"),
+        Map.entry("QUEUE_FULL", "the box has 16 actions waiting; wait for some to finish, then retry"),
+        Map.entry("HUMAN_IN_CONTROL", "a person holds control; wait until they hand back, then retry (read-only actions still run)"),
+        Map.entry("NOT_CONTROLLER", "another agent controls this box; ask its owner to hand it off (handoff), or open a view door"),
+        Map.entry("VIEW_ONLY", "a view door cannot write; open a control door"),
+        Map.entry("BAD_INPUT", "check the input against the action's schema (describe, or kinds)"),
+        Map.entry("NO_SUCH_ACTION", "list the kind's actions with describe or kinds"),
+        Map.entry("ACTION_TIMEOUT", "the action ran past its timeout; split the work into smaller actions"),
+        Map.entry("ENGINE_RESTARTED", "the engine died and was restarted with the scene replayed; retry the action"),
+        Map.entry("TOO_LARGE", "ask for less: read with offset and length, or write a smaller file"),
+        Map.entry("BAD_PATH", "use a relative path under files/ with one of the kind's extensions, no .. and no symlink out"),
+        Map.entry("ENGINE_ERROR", "the engine refused the input; fix it from the message (nothing was journaled)"),
+        Map.entry("JOURNAL_FULL", "the engine journal is full: tx reset, then rebuild the scene from a script in files/"),
+        Map.entry("ENGINE_MISMATCH", "the box's engine would not start or lacks a tool; upgrade the box"),
+        Map.entry("KIND_MISMATCH", "the box's disk was made for another kind version; upgrade the box"),
+        Map.entry("AMBIGUOUS", "add nth (0-based) or exact: true, or use a ref from a snapshot"),
+        Map.entry("DIALOG_OPEN", "answer it with dialog (accept true or false, promptText for a prompt), then retry"),
+        Map.entry("HUMAN_NEEDED", "call askHuman with a reason and wait until the person hands back; never try to solve or get around it"));
 
     /** How to reach the API; every field is optional and falls back as the header's "Discovery" says. */
     public static final class Options {
@@ -95,6 +130,7 @@ public class Kloudlite {
     private final CodeBoxes codeBoxes = new CodeBoxes();
     private final McpServers mcpServers = new McpServers();
     private final BrowserSandboxes browserSandboxes = new BrowserSandboxes();
+    private final ToolBoxes toolBoxes = new ToolBoxes();
 
     /** The login of {@code kloudlite}: argument-free discovery. */
     public Kloudlite() {
@@ -196,6 +232,11 @@ public class Kloudlite {
         return browserSandboxes;
     }
 
+    /** Engines of a kind (phase 1: {@code forma}, 3D modeling) in a VM of their own: {@code /v1/tool-boxes}. */
+    public ToolBoxes toolBoxes() {
+        return toolBoxes;
+    }
+
     /** The caller's own ceiling and what is against it. */
     public String quota() throws IOException, InterruptedException {
         return quota(null);
@@ -254,7 +295,7 @@ public class Kloudlite {
         b.header("Authorization", "Bearer " + token);
         HttpResponse<String> resp = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() < 200 || resp.statusCode() > 299) {
-            throw new ApiException(resp.statusCode(), errorText(resp.body()));
+            throw apiError(resp.statusCode(), resp.body());
         }
         return resp;
     }
@@ -498,6 +539,7 @@ public class Kloudlite {
     public static class Ide {
         private final String url;
         private final String token; // null = none
+        private Duration timeout = Duration.ofSeconds(630);
         private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
 
         public Ide(IdeOptions opts) {
@@ -621,7 +663,7 @@ public class Kloudlite {
             HttpRequest.Builder b = HttpRequest.newBuilder()
                 .uri(URI.create(url + path))
                 // exec may legitimately run for ten minutes; the request outlasts it.
-                .timeout(Duration.ofSeconds(630))
+                .timeout(timeout)
                 .header("User-Agent", "kloudlite-sdk-java/" + VERSION)
                 .header("Accept", "application/json")
                 .method(method, jsonBody == null
@@ -631,7 +673,7 @@ public class Kloudlite {
             if (token != null) b.header("Authorization", "Bearer " + token);
             HttpResponse<String> resp = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() < 200 || resp.statusCode() > 299) {
-                throw new ApiException(resp.statusCode(), errorText(resp.body()));
+                throw apiError(resp.statusCode(), resp.body());
             }
             return resp.body();
         }
@@ -1629,6 +1671,121 @@ public class Kloudlite {
                 "{\"action\":" + quote(need(action, "action")) + (inner.isEmpty() ? "" : "," + inner) + "}");
         }
 
+        // ── typed helpers: each is one {@link #act} with the action's wire arguments ──
+
+        /**
+         * The page as an accessibility tree with refs: {@code {tab, url, title, tree, refs, truncated,
+         * next_offset?, challenge?, hint?}}. {@code scope} (a ref or text) narrows it; {@code offset}
+         * (lines) pages on from {@code next_offset}; {@code challenge} says why the page looks like a
+         * captcha, which only a person may go on from (see {@link #askHuman}).
+         */
+        public String snapshot(BrowserSnapshot p) throws IOException, InterruptedException {
+            return run(p.sandbox, "snapshot", new Json().str("tab", p.tab).str("scope", p.scope)
+                .num("max_chars", p.maxChars).bool("interactive_only", p.interactiveOnly).num("offset", p.offset));
+        }
+
+        /** Answers what the click changed: {@code {url?, navigated?, opened_tab?, dialog?, message?}}. */
+        public String click(BrowserClick p) throws IOException, InterruptedException {
+            return run(p.sandbox, "click", Target.flat(new Json(), p.target).str("button", p.button)
+                .num("count", p.count).raw("modifiers", p.modifiers == null ? null : strings(p.modifiers)));
+        }
+
+        public String dblclick(BrowserClick p) throws IOException, InterruptedException {
+            return run(p.sandbox, "dblclick", Target.flat(new Json(), p.target).str("button", p.button)
+                .raw("modifiers", p.modifiers == null ? null : strings(p.modifiers)));
+        }
+
+        /** Drag {@code target} onto {@code to} (a target) or the point {@code toX}/{@code toY}. */
+        public String drag(BrowserDrag p) throws IOException, InterruptedException {
+            Json j = Target.flat(new Json(), p.target);
+            if (p.to != null) j.raw("to", p.to.into(new Json()).toString());
+            return run(p.sandbox, "drag", j.dbl("to_x", p.toX).dbl("to_y", p.toY));
+        }
+
+        public String hover(BrowserOn p) throws IOException, InterruptedException {
+            return run(p.sandbox, "hover", Target.flat(new Json(), p.target));
+        }
+
+        public String focus(BrowserOn p) throws IOException, InterruptedException {
+            return run(p.sandbox, "focus", Target.flat(new Json(), p.target));
+        }
+
+        /** Type {@code value} into the target; {@code submit} presses Enter after. */
+        public String type(BrowserType p) throws IOException, InterruptedException {
+            return run(p.sandbox, "type", Target.flat(new Json(), p.target).str("value", need(p.value, "value"))
+                .bool("submit", p.submit));
+        }
+
+        public String select(BrowserType p) throws IOException, InterruptedException {
+            return run(p.sandbox, "select", Target.flat(new Json(), p.target).str("value", need(p.value, "value")));
+        }
+
+        /** Put a file into a file input: {@code path} in the sandbox's files area, or {@code name} with {@code contentB64}. */
+        public String upload(BrowserUpload p) throws IOException, InterruptedException {
+            return run(p.sandbox, "upload", Target.flat(new Json(), p.target).str("path", p.path)
+                .str("name", p.name).str("content_b64", p.contentB64));
+        }
+
+        /** No target: the page; a target alone: into view; {@code direction} with {@code amount} (CSS px) wheels there. */
+        public String scroll(BrowserScroll p) throws IOException, InterruptedException {
+            return run(p.sandbox, "scroll", Target.flat(new Json(), p.target).str("direction", p.direction)
+                .dbl("amount", p.amount));
+        }
+
+        /** {@code innerText} of the target, the page, or a downloaded {@code file}: {@code {text, chars, truncated}}. */
+        public String readText(BrowserReadText p) throws IOException, InterruptedException {
+            return run(p.sandbox, "read_text", Target.flat(new Json(), p.target).num("max_chars", p.maxChars)
+                .str("file", p.file));
+        }
+
+        /** Wait for one of {@code text}, {@code selector}, {@code url} (contains), {@code ref} or {@code idle}; {@code gone} waits for it to go away. */
+        public String waitFor(BrowserWaitFor p) throws IOException, InterruptedException {
+            return run(p.sandbox, "wait_for", new Json().str("text", p.text).str("selector", p.selector)
+                .str("url", p.url).str("ref", p.ref).bool("idle", p.idle).bool("gone", p.gone)
+                .num("timeout_ms", p.timeoutMs).str("tab", p.tab));
+        }
+
+        /** Answer the tab's open JS dialog. */
+        public String dialog(BrowserDialog p) throws IOException, InterruptedException {
+            return run(p.sandbox, "dialog", new Json().bool("accept", need(p.accept, "accept"))
+                .str("prompt_text", p.promptText).str("tab", p.tab));
+        }
+
+        public String switchTab(String sandbox, String tab) throws IOException, InterruptedException {
+            return run(sandbox, "switch_tab", new Json().str("tab", need(tab, "tab")));
+        }
+
+        /** Play, pause, seek (to {@code time} seconds), mute or unmute a video or audio element. */
+        public String media(BrowserMedia p) throws IOException, InterruptedException {
+            return run(p.sandbox, "media", Target.flat(new Json(), need(p.target, "target"))
+                .str("op", need(p.op, "op")).dbl("time", p.time));
+        }
+
+        /** Finished downloads and those still running: {@code {files, in_progress}}. */
+        public String downloads(String sandbox) throws IOException, InterruptedException {
+            return run(sandbox, "downloads", new Json());
+        }
+
+        /**
+         * Ask a person to take over (a captcha, a login) and wait until they hand back or
+         * {@code waitSecs} runs out. The service holds each call up to 50 s and answers
+         * {@code waiting}; this calls again (the same ask) until the state is not {@code waiting}.
+         * Answers {@code {state, handedBack, controller, remaining_secs?, hint?}}.
+         */
+        public String askHuman(BrowserAskHuman p) throws IOException, InterruptedException {
+            String body = new Json().str("action", "ask_human").str("reason", need(p.reason, "reason"))
+                .num("wait_secs", p.waitSecs).toString();
+            while (true) {
+                String r = exchange("POST", path(p.sandbox, "/actions"), body, "application/json",
+                    Duration.ofSeconds(70)).body();
+                if (!"waiting".equals(text(JsonReader.parsed(r).get("state")))) return r;
+            }
+        }
+
+        private String run(String sandbox, String action, Json args) throws IOException, InterruptedException {
+            return act(need(sandbox, "sandbox"), action, args.toString());
+        }
+
         /** "take": a person takes control from the agent; "release" hands it back. */
         public String control(String sandbox, String action) throws IOException, InterruptedException {
             return api("POST", path(sandbox, "/control"), obj("action", need(action, "action")));
@@ -1671,6 +1828,484 @@ public class Kloudlite {
         /** A copy of a snapshot of this sandbox ({@code fromSnapshot}, else its newest). */
         public CreateBrowserSandbox fromBox(String v) { fromBox = v; return this; }
         public CreateBrowserSandbox fromSnapshot(String v) { fromSnapshot = v; return this; }
+    }
+
+    /** Where a browser action acts: a ref from the latest snapshot, visible text, or a viewport point; plus an optional tab. */
+    public static final class Target {
+        private String ref, text, tab;
+        private Long nth;
+        private Boolean exact;
+        private Double x, y;
+
+        public static Target byRef(String ref) { Target t = new Target(); t.ref = ref; return t; }
+        /** Visible text; {@code nth} (0-based) or {@code exact} (whole-name) settle several matches. */
+        public static Target byText(String text) { Target t = new Target(); t.text = text; return t; }
+        public static Target at(double x, double y) { Target t = new Target(); t.x = x; t.y = y; return t; }
+        public Target nth(long v) { nth = v; return this; }
+        public Target exact(boolean v) { exact = v; return this; }
+        public Target tab(String v) { tab = v; return this; }
+
+        Json into(Json j) {
+            return j.str("ref", ref).str("text", text).num("nth", nth).bool("exact", exact)
+                .dbl("x", x).dbl("y", y).str("tab", tab);
+        }
+
+        /** The target's fields flattened into {@code j}; a null target adds none. */
+        static Json flat(Json j, Target t) {
+            return t == null ? j : t.into(j);
+        }
+    }
+
+    public static final class BrowserSnapshot {
+        private String sandbox, tab, scope;
+        private Long maxChars, offset;
+        private Boolean interactiveOnly;
+
+        public BrowserSnapshot sandbox(String v) { sandbox = v; return this; }
+        public BrowserSnapshot tab(String v) { tab = v; return this; }
+        public BrowserSnapshot scope(String v) { scope = v; return this; }
+        public BrowserSnapshot maxChars(long v) { maxChars = v; return this; }
+        public BrowserSnapshot interactiveOnly(boolean v) { interactiveOnly = v; return this; }
+        public BrowserSnapshot offset(long v) { offset = v; return this; }
+    }
+
+    /** {@link BrowserSandboxes#click} and {@link BrowserSandboxes#dblclick} (which ignores {@code count}). */
+    public static final class BrowserClick {
+        private String sandbox, button;
+        private Target target;
+        private Long count;
+        private List<String> modifiers;
+
+        public BrowserClick sandbox(String v) { sandbox = v; return this; }
+        public BrowserClick target(Target v) { target = need(v, "target"); return this; }
+        /** left, right or middle. */
+        public BrowserClick button(String v) { button = v; return this; }
+        public BrowserClick count(long v) { count = v; return this; }
+        /** Alt, Control, Meta or Shift. */
+        public BrowserClick modifiers(String... v) { modifiers = Arrays.asList(v); return this; }
+    }
+
+    public static final class BrowserDrag {
+        private String sandbox;
+        private Target target, to;
+        private Double toX, toY;
+
+        public BrowserDrag sandbox(String v) { sandbox = v; return this; }
+        public BrowserDrag target(Target v) { target = need(v, "target"); return this; }
+        public BrowserDrag to(Target v) { to = v; return this; }
+        public BrowserDrag to(double x, double y) { toX = x; toY = y; return this; }
+    }
+
+    /** {@link BrowserSandboxes#hover} and {@link BrowserSandboxes#focus}. */
+    public static final class BrowserOn {
+        private String sandbox;
+        private Target target;
+
+        public BrowserOn sandbox(String v) { sandbox = v; return this; }
+        public BrowserOn target(Target v) { target = need(v, "target"); return this; }
+    }
+
+    /** {@link BrowserSandboxes#type} and {@link BrowserSandboxes#select} (which ignores {@code submit}). */
+    public static final class BrowserType {
+        private String sandbox, value;
+        private Target target;
+        private Boolean submit;
+
+        public BrowserType sandbox(String v) { sandbox = v; return this; }
+        public BrowserType target(Target v) { target = need(v, "target"); return this; }
+        public BrowserType value(String v) { value = v; return this; }
+        /** Press Enter after typing. */
+        public BrowserType submit(boolean v) { submit = v; return this; }
+    }
+
+    public static final class BrowserUpload {
+        private String sandbox, path, name, contentB64;
+        private Target target;
+
+        public BrowserUpload sandbox(String v) { sandbox = v; return this; }
+        public BrowserUpload target(Target v) { target = need(v, "target"); return this; }
+        public BrowserUpload path(String v) { path = v; return this; }
+        public BrowserUpload name(String v) { name = v; return this; }
+        public BrowserUpload contentB64(String v) { contentB64 = v; return this; }
+    }
+
+    public static final class BrowserScroll {
+        private String sandbox, direction;
+        private Target target;
+        private Double amount;
+
+        public BrowserScroll sandbox(String v) { sandbox = v; return this; }
+        public BrowserScroll target(Target v) { target = v; return this; }
+        /** up, down, left or right. */
+        public BrowserScroll direction(String v) { direction = v; return this; }
+        public BrowserScroll amount(double v) { amount = v; return this; }
+    }
+
+    public static final class BrowserReadText {
+        private String sandbox, file;
+        private Target target;
+        private Long maxChars;
+
+        public BrowserReadText sandbox(String v) { sandbox = v; return this; }
+        public BrowserReadText target(Target v) { target = v; return this; }
+        public BrowserReadText maxChars(long v) { maxChars = v; return this; }
+        public BrowserReadText file(String v) { file = v; return this; }
+    }
+
+    public static final class BrowserWaitFor {
+        private String sandbox, text, selector, url, ref, tab;
+        private Boolean idle, gone;
+        private Long timeoutMs;
+
+        public BrowserWaitFor sandbox(String v) { sandbox = v; return this; }
+        public BrowserWaitFor text(String v) { text = v; return this; }
+        public BrowserWaitFor selector(String v) { selector = v; return this; }
+        public BrowserWaitFor url(String v) { url = v; return this; }
+        public BrowserWaitFor ref(String v) { ref = v; return this; }
+        public BrowserWaitFor idle(boolean v) { idle = v; return this; }
+        public BrowserWaitFor gone(boolean v) { gone = v; return this; }
+        public BrowserWaitFor timeoutMs(long v) { timeoutMs = v; return this; }
+        public BrowserWaitFor tab(String v) { tab = v; return this; }
+    }
+
+    public static final class BrowserDialog {
+        private String sandbox, promptText, tab;
+        private Boolean accept;
+
+        public BrowserDialog sandbox(String v) { sandbox = v; return this; }
+        public BrowserDialog accept(boolean v) { accept = v; return this; }
+        public BrowserDialog promptText(String v) { promptText = v; return this; }
+        public BrowserDialog tab(String v) { tab = v; return this; }
+    }
+
+    public static final class BrowserMedia {
+        private String sandbox, op;
+        private Target target;
+        private Double time;
+
+        public BrowserMedia sandbox(String v) { sandbox = v; return this; }
+        public BrowserMedia target(Target v) { target = v; return this; }
+        /** play, pause, seek, mute or unmute. */
+        public BrowserMedia op(String v) { op = v; return this; }
+        public BrowserMedia time(double v) { time = v; return this; }
+    }
+
+    public static final class BrowserAskHuman {
+        private String sandbox, reason;
+        private Long waitSecs;
+
+        public BrowserAskHuman sandbox(String v) { sandbox = v; return this; }
+        public BrowserAskHuman reason(String v) { reason = v; return this; }
+        public BrowserAskHuman waitSecs(long v) { waitSecs = v; return this; }
+    }
+
+    /** Above the longest action timeout (30 min). */
+    static final Duration TOOLBOX_ACT = Duration.ofMillis(1_830_000);
+    /** The most one {@code read} answers; {@link ToolBoxes#download} reads in chunks of it. */
+    public static final int TOOLBOX_READ_MAX = 1024 * 1024;
+
+    /**
+     * Tool boxes, over {@code /v1/tool-boxes}: one engine of a KIND (phase 1: {@code forma}, 3D
+     * modeling) in a VM of its own, with state that outlives stop and start. A box is named
+     * {@code "name"}, {@code "team/name"} or by its id. Actions go through the box's door:
+     * {@code POST /door}, then {@code POST {url}/act/{action}}. A writing action needs a
+     * {@code control} door, which only the box's one agent gets (403 {@code NOT_CONTROLLER} for
+     * anyone else); an {@link ApiException} carries the {@code code} and {@code hint}.
+     */
+    public class ToolBoxes {
+        /** The catalog: each kind's id, classes and whole manifest (actions with input schemas). */
+        public String kinds() throws IOException, InterruptedException {
+            return api("GET", "/v1/tool-kinds", null);
+        }
+
+        /** 201 with the box; it starts running unless {@code running(false)}. {@code fromBox} (with {@code fromSnapshot}, else its newest) clones. */
+        public String create(CreateToolBox p) throws IOException, InterruptedException {
+            String[] on = owned(need(p.box, "box"));
+            return api("POST", "/v1/tool-boxes", new Json()
+                .str("name", on[1]).str("kind", need(p.kind, "kind")).str("team", on[0])
+                .str("class", p.boxClass).num("sizeGb", p.sizeGb).bool("running", p.running)
+                .num("idleStopMinutes", p.idleStopMinutes).raw("from", fromOf(p.fromBox, p.fromSnapshot))
+                .toString());
+        }
+
+        /** Either filter may be null. */
+        public String list(String team, String kind) throws IOException, InterruptedException {
+            return api("GET", "/v1/tool-boxes" + query("team", team, "kind", kind), null);
+        }
+
+        public String get(String box) throws IOException, InterruptedException {
+            return api("GET", path(box, ""), null);
+        }
+
+        /** 202; its disk and snapshots go with it. The owner or a team admin only. */
+        public String delete(String box) throws IOException, InterruptedException {
+            return api("DELETE", path(box, ""), null);
+        }
+
+        /** 409 RUNNING_LIMIT past 2 running per owner. */
+        public String start(String box) throws IOException, InterruptedException {
+            return api("POST", path(box, "/start"), null);
+        }
+
+        public String stop(String box) throws IOException, InterruptedException {
+            return api("POST", path(box, "/stop"), null);
+        }
+
+        /** A class or size applies at the next start; a size only grows. */
+        public String patch(PatchToolBox p) throws IOException, InterruptedException {
+            return api("PATCH", path(p.box, ""), new Json().num("idleStopMinutes", p.idleStopMinutes)
+                .str("class", p.boxClass).num("sizeGb", p.sizeGb).toString());
+        }
+
+        /** Give control to {@code agent} ({@code token:<id16>} or {@code netgroup:<name>}); null frees it for the next agent that opens a control door. */
+        public String handoff(String box, String agent) throws IOException, InterruptedException {
+            return api("POST", path(box, "/handoff"), "{\"agent\":" + (agent == null ? "null" : quote(agent)) + "}");
+        }
+
+        /** Move a stopped box to its kind's newest version (empties the journal). */
+        public String upgrade(String box) throws IOException, InterruptedException {
+            return api("POST", path(box, "/upgrade"), null);
+        }
+
+        /** {@code {url, token, expires_at, mode, embed_url?}}; {@code mode} is "view" or "control". */
+        public String door(String box, String mode) throws IOException, InterruptedException {
+            return api("POST", path(box, "/door"), obj("mode", need(mode, "mode")));
+        }
+
+        /** A view door's iframe-able live viewer at the gateway. */
+        public String embedUrl(String box) throws IOException, InterruptedException {
+            return embedUrl(new EmbedToolBox().box(box));
+        }
+
+        /**
+         * An iframe-able live viewer of the box at the gateway (the token is in the URL fragment); mode
+         * defaults to "view". It posts {@code {type: "kode:toolbox:ready"}} once it shows the box, then
+         * {@code {type: "kode:toolbox:event", seq, action, ok, summary}} per action, to the parent page.
+         */
+        public String embedUrl(EmbedToolBox p) throws IOException, InterruptedException {
+            String d = api("POST", path(p.box, "/door"), new Json().str("mode", or(p.mode, "view"))
+                .bool("embed", true).num("ttlSecs", p.ttlSecs).toString());
+            String url = text(JsonReader.parsed(d).get("embed_url"));
+            if (url == null) throw new ApiException(502, "the door answer carried no embed_url");
+            return url;
+        }
+
+        /** Run one action of the box's kind (or a built-in) through a control door; {@code inputJson} is a JSON object checked against its schema, or null. */
+        public String act(String box, String action, String inputJson) throws IOException, InterruptedException {
+            return through(box, "control", "POST", "/act/" + seg(need(action, "action")), inputJson == null ? "{}" : inputJson);
+        }
+
+        /** Forma: run Forma code against the scene; {@code out} paths are built, rendered and exported in the same call. Answers {@code {text, images: [{path, bytes, png?}]}}. */
+        public String eval(EvalForma p) throws IOException, InterruptedException {
+            return act(p.box, "eval", new Json().str("code", need(p.code, "code")).bool("strict", p.strict)
+                .raw("out", p.out == null ? null : strings(p.out)).str("part", p.part).bool("scene", p.scene)
+                .num("size", p.size).str("view", p.view).toString());
+        }
+
+        /** Forma: read the scene (invariants), one {@code part}, {@code lint}, or a language {@code topic}; writes nothing. */
+        public String inspect(InspectForma p) throws IOException, InterruptedException {
+            return act(p.box, "inspect", new Json().str("topic", p.topic).str("part", p.part).bool("lint", p.lint).toString());
+        }
+
+        /** Forma: scene checkpoints: checkpoint/rollback a {@code tag}, undo, or reset (also empties the journal). */
+        public String tx(ToolBoxTx p) throws IOException, InterruptedException {
+            return act(p.box, "tx", new Json().str("action", need(p.action, "action")).str("tag", p.tag).toString());
+        }
+
+        /** Forma: write the scene (or one {@code part}) to {@code path} or {@code paths} (.glb .step .stl .3mf .obj .svg .png); answers the paths written beside the action's answer. */
+        public ExportResult export(ExportForma p) throws IOException, InterruptedException {
+            String r = act(p.box, "export", new Json().str("path", p.path)
+                .raw("paths", p.paths == null ? null : strings(p.paths)).str("part", p.part).bool("scene", p.scene)
+                .num("size", p.size).str("view", p.view).toString());
+            return new ExportResult(r, p.paths != null ? p.paths : p.path != null ? List.of(p.path) : List.of());
+        }
+
+        /** The entries of a directory under {@code files/} (the root when null): {@code {files: [{name, dir, size}]}}. */
+        public String files(String box, String path) throws IOException, InterruptedException {
+            return through(box, "view", "POST", "/act/files", obj("path", path));
+        }
+
+        /** At most {@code length} (up to 1 MiB) bytes of a file from {@code offset}: {@code {text}} when UTF-8, else {@code {base64}}. */
+        public String read(ToolBoxFile p) throws IOException, InterruptedException {
+            return through(p.box, "view", "POST", "/act/read", readBody(p.path, p.offset, p.length));
+        }
+
+        /** Write text (at most 1 MiB) to a file under {@code files/}: {@code {written}}. */
+        public String write(ToolBoxFile p) throws IOException, InterruptedException {
+            return through(p.box, "control", "POST", "/act/write",
+                obj("path", need(p.path, "path"), "content", need(p.content, "content")));
+        }
+
+        /** The kind's manifest, the engine's own descriptions and the built-ins. */
+        public String describe(String box) throws IOException, InterruptedException {
+            return through(box, "view", "GET", "/describe", null);
+        }
+
+        /** A whole file's bytes, read through {@code read} 1 MiB at a time over one view door. */
+        public byte[] download(String box, String path) throws IOException, InterruptedException {
+            Ide ide = ide(door(box, "view"));
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            while (true) {
+                Map<String, Object> r = JsonReader.parsed(
+                    ide.send("POST", "/act/read", readBody(need(path, "path"), (long) out.size(), (long) TOOLBOX_READ_MAX)));
+                Object b64 = r.get("base64");
+                byte[] b = b64 != null
+                    ? java.util.Base64.getDecoder().decode(b64.toString())
+                    : text(r.get("text")) == null ? new byte[0] : text(r.get("text")).getBytes(StandardCharsets.UTF_8);
+                out.write(b, 0, b.length);
+                if (b.length < TOOLBOX_READ_MAX) return out.toByteArray();
+            }
+        }
+
+        /** The box's recent actions (the last 200), read through the api. */
+        public String history(String box) throws IOException, InterruptedException {
+            return api("GET", path(box, "/history"), null);
+        }
+
+        /** Newest first. */
+        public String snapshots(String box) throws IOException, InterruptedException {
+            return api("GET", path(box, "/snapshots"), null);
+        }
+
+        /** 202 {@code {snapshot, version}}; a running box is 409: stop it first. {@code message} may be null. */
+        public String takeSnapshot(String box, String message) throws IOException, InterruptedException {
+            return api("POST", path(box, "/snapshots"), obj("message", message));
+        }
+
+        /** A stopped box's disk goes back to {@code snapshot} (a version or an id) before its next start. */
+        public String restore(String box, String snapshot) throws IOException, InterruptedException {
+            return api("POST", path(box, "/restore"), fromBody(snapshot));
+        }
+
+        private String through(String box, String mode, String method, String path, String body)
+                throws IOException, InterruptedException {
+            return ide(door(box, mode)).send(method, path, body);
+        }
+
+        private Ide ide(String door) throws ApiException {
+            Map<String, Object> d = JsonReader.parsed(door);
+            Ide ide = new Ide(new IdeOptions().url(text(d.get("url"))).token(text(d.get("token"))));
+            ide.timeout = TOOLBOX_ACT;
+            return ide;
+        }
+
+        private String readBody(String path, Long offset, Long length) {
+            return new Json().str("path", need(path, "path")).num("offset", offset).num("length", length).toString();
+        }
+
+        private String path(String box, String tail) {
+            return at("/v1/tool-boxes/", need(box, "box"), tail);
+        }
+    }
+
+    /** {@link ToolBoxes#export}'s answer: the action's raw JSON and the files it wrote, relative to the box's {@code files/} (as download and read take them). */
+    public static final class ExportResult {
+        public final String json;
+        public final List<String> paths;
+
+        ExportResult(String json, List<String> paths) {
+            this.json = json;
+            this.paths = paths;
+        }
+    }
+
+    public static final class CreateToolBox {
+        private String box, kind, boxClass, fromBox, fromSnapshot;
+        private Long sizeGb, idleStopMinutes;
+        private Boolean running;
+
+        public CreateToolBox box(String v) { box = v; return this; }
+        public CreateToolBox kind(String v) { kind = v; return this; }
+        /** The kind's machine class (the wire field {@code class}). */
+        public CreateToolBox boxClass(String v) { boxClass = v; return this; }
+        public CreateToolBox sizeGb(long v) { sizeGb = v; return this; }
+        public CreateToolBox running(boolean v) { running = v; return this; }
+        public CreateToolBox idleStopMinutes(long v) { idleStopMinutes = v; return this; }
+        public CreateToolBox fromBox(String v) { fromBox = v; return this; }
+        public CreateToolBox fromSnapshot(String v) { fromSnapshot = v; return this; }
+    }
+
+    public static final class PatchToolBox {
+        private String box, boxClass;
+        private Long sizeGb, idleStopMinutes;
+
+        public PatchToolBox box(String v) { box = v; return this; }
+        public PatchToolBox boxClass(String v) { boxClass = v; return this; }
+        public PatchToolBox sizeGb(long v) { sizeGb = v; return this; }
+        public PatchToolBox idleStopMinutes(long v) { idleStopMinutes = v; return this; }
+    }
+
+    public static final class EmbedToolBox {
+        private String box, mode;
+        private Long ttlSecs;
+
+        public EmbedToolBox box(String v) { box = v; return this; }
+        /** "view" (the default) or "control". */
+        public EmbedToolBox mode(String v) { mode = v; return this; }
+        public EmbedToolBox ttlSecs(long v) { ttlSecs = v; return this; }
+    }
+
+    /** {@link ToolBoxes#eval}: {@code view} is quad, front, back, right, left, top or iso. */
+    public static final class EvalForma {
+        private String box, code, part, view;
+        private Boolean strict, scene;
+        private List<String> out;
+        private Long size;
+
+        public EvalForma box(String v) { box = v; return this; }
+        public EvalForma code(String v) { code = v; return this; }
+        public EvalForma strict(boolean v) { strict = v; return this; }
+        public EvalForma out(String... v) { out = Arrays.asList(v); return this; }
+        public EvalForma part(String v) { part = v; return this; }
+        public EvalForma scene(boolean v) { scene = v; return this; }
+        public EvalForma size(long v) { size = v; return this; }
+        public EvalForma view(String v) { view = v; return this; }
+    }
+
+    public static final class InspectForma {
+        private String box, topic, part;
+        private Boolean lint;
+
+        public InspectForma box(String v) { box = v; return this; }
+        public InspectForma topic(String v) { topic = v; return this; }
+        public InspectForma part(String v) { part = v; return this; }
+        public InspectForma lint(boolean v) { lint = v; return this; }
+    }
+
+    /** {@link ToolBoxes#tx}: {@code action} is checkpoint, rollback, undo or reset. */
+    public static final class ToolBoxTx {
+        private String box, action, tag;
+
+        public ToolBoxTx box(String v) { box = v; return this; }
+        public ToolBoxTx action(String v) { action = v; return this; }
+        public ToolBoxTx tag(String v) { tag = v; return this; }
+    }
+
+    public static final class ExportForma {
+        private String box, path, part, view;
+        private List<String> paths;
+        private Boolean scene;
+        private Long size;
+
+        public ExportForma box(String v) { box = v; return this; }
+        public ExportForma path(String v) { path = v; return this; }
+        public ExportForma paths(String... v) { paths = Arrays.asList(v); return this; }
+        public ExportForma part(String v) { part = v; return this; }
+        public ExportForma scene(boolean v) { scene = v; return this; }
+        public ExportForma size(long v) { size = v; return this; }
+        public ExportForma view(String v) { view = v; return this; }
+    }
+
+    /** {@link ToolBoxes#read} (box, path, offset, length) and {@link ToolBoxes#write} (box, path, content). */
+    public static final class ToolBoxFile {
+        private String box, path, content;
+        private Long offset, length;
+
+        public ToolBoxFile box(String v) { box = v; return this; }
+        public ToolBoxFile path(String v) { path = v; return this; }
+        public ToolBoxFile offset(long v) { offset = v; return this; }
+        public ToolBoxFile length(long v) { length = v; return this; }
+        public ToolBoxFile content(String v) { content = v; return this; }
     }
 
     /**
@@ -2886,6 +3521,11 @@ public class Kloudlite {
             return raw(key, v == null ? null : v.toString());
         }
 
+        /** A JSON number from a double; a whole value prints without ".0". */
+        Json dbl(String key, Double v) {
+            return raw(key, v == null ? null : v == Math.rint(v) && !v.isInfinite() ? Long.toString(v.longValue()) : v.toString());
+        }
+
         Json bool(String key, Boolean v) {
             return raw(key, v == null ? null : v.toString());
         }
@@ -2934,18 +3574,25 @@ public class Kloudlite {
         return q2 > q1 ? json.substring(q1 + 1, q2) : null;
     }
 
-    /** The server answers errors as {"error": …} or plain text; take either. */
-    static String errorText(String raw) {
+    /** The error of a non-2xx answer: {@code {code, message|error, hint?}}, {@code {error}}, or plain text. */
+    static ApiException apiError(int status, String raw) {
         String text = raw == null ? "" : raw.trim();
-        // Just enough parsing for the one shape the server sends; no JSON dependency.
         if (text.startsWith("{")) {
-            int k = text.indexOf("\"error\"");
-            if (k >= 0) {
-                int q1 = text.indexOf('"', text.indexOf(':', k) + 1);
-                int q2 = q1 < 0 ? -1 : text.indexOf('"', q1 + 1);
-                if (q2 > q1) return text.substring(q1 + 1, q2);
+            try {
+                Map<String, Object> p = JsonReader.parsed(text);
+                if (p.containsKey("error") || p.containsKey("code") || p.containsKey("message")) {
+                    Object c = p.get("code");
+                    String code = c instanceof String ? (String) c : null;
+                    Object h = p.get("hint");
+                    String hint = h instanceof String ? (String) h : code == null ? null : ERROR_HINTS.get(code);
+                    String msg = text(p.get("message"));
+                    if (msg == null) msg = text(p.get("error"));
+                    return new ApiException(status, msg != null ? msg : code != null ? code : "request failed", code, hint);
+                }
+            } catch (ApiException e) {
+                // not JSON: plain text
             }
         }
-        return text.isEmpty() ? "request failed" : text;
+        return new ApiException(status, text.isEmpty() ? "request failed" : text);
     }
 }

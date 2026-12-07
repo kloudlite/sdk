@@ -1,6 +1,6 @@
 {
   "name": "@kloudlite/sdk",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Kloudlite SDK for TypeScript",
   "type": "module",
   "main": "./dist/index.js",
@@ -16,6 +16,6 @@
   "publishConfig": { "access": "public" },
   "repository": { "type": "git", "url": "git+https://github.com/kloudlite/sdk.git", "directory": "typescript" },
   "homepage": "https://github.com/kloudlite/sdk",
-  "scripts": { "build": "tsc -p tsconfig.build.json" },
+  "scripts": { "build": "tsc -p tsconfig.build.json", "test": "bun test ./index.test.ts" },
   "license": "Apache-2.0"
 }

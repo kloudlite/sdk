@@ -36,7 +36,7 @@ import (
 	"time"
 )
 
-const Version = "0.7.0"
+const Version = "0.8.0"
 
 // NoLogin is the error of a client with no token.
 const NoLogin = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
@@ -44,13 +44,22 @@ const NoLogin = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kl
 // ErrNotImplemented is what the parts of the API this SDK does not carry answer.
 var ErrNotImplemented = errors.New("not implemented")
 
-// ApiError is a non-2xx answer: Status is the HTTP code, Message the server's text.
+// ApiError is a non-2xx answer: Status is the HTTP code, Message the server's
+// text. Code and Hint are set when the server answered {code, message, hint?}
+// (a tool box or browser sandbox); Hint falls back to ErrorHints[Code].
 type ApiError struct {
 	Status  int
 	Message string
+	Code    string
+	Hint    string
 }
 
-func (e *ApiError) Error() string { return fmt.Sprintf("%d: %s", e.Status, e.Message) }
+func (e *ApiError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("%d: %s [%s]", e.Status, e.Message, e.Code)
+	}
+	return fmt.Sprintf("%d: %s", e.Status, e.Message)
+}
 
 // Ptr answers a pointer to v — for the few fields whose zero value is a real
 // choice (SetTTL's ttlSecs), where nil means
@@ -71,6 +80,7 @@ type Client struct {
 	CodeBoxes        *CodeBoxes
 	MCPServers       *MCPServers
 	BrowserSandboxes *BrowserSandboxes
+	ToolBoxes        *ToolBoxes
 
 	baseURL string
 	token   string
@@ -142,6 +152,7 @@ func New(opts Options) *Client {
 	c.CodeBoxes = &CodeBoxes{c}
 	c.MCPServers = &MCPServers{c}
 	c.BrowserSandboxes = &BrowserSandboxes{c}
+	c.ToolBoxes = &ToolBoxes{c}
 	return c
 }
 
@@ -220,7 +231,7 @@ func (c *Client) do(hc *http.Client, method, path string, query url.Values, body
 		return nil, nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, nil, &ApiError{Status: resp.StatusCode, Message: errorText(raw)}
+		return nil, nil, apiError(resp.StatusCode, raw)
 	}
 	return raw, resp.Header, nil
 }
@@ -828,7 +839,7 @@ func (i *Ide) send(method, path string, body map[string]any) (any, error) {
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, &ApiError{Status: resp.StatusCode, Message: errorText(raw)}
+		return nil, apiError(resp.StatusCode, raw)
 	}
 	if len(raw) == 0 {
 		return nil, nil
@@ -1514,16 +1525,55 @@ func (c *Connectors) Delete(name string) error {
 	return c.c.call("DELETE", "/v1/connectors/"+seg(name), nil, nil, nil)
 }
 
-// The server answers errors as {"error": …} or plain text; take either.
-func errorText(raw []byte) string {
+// ErrorHints says what to do about each code a tool box or browser sandbox
+// answers, when the server sends no hint of its own.
+var ErrorHints = map[string]string{
+	"STOPPED":          "start the box, then repeat the action; nothing starts one implicitly",
+	"RUNNING_LIMIT":    "stop another running box first, or create this one with running: false",
+	"NO_CAPACITY":      "no capacity right now; retry in a little while",
+	"QUEUE_FULL":       "the box has 16 actions waiting; wait for some to finish, then retry",
+	"HUMAN_IN_CONTROL": "a person holds control; wait until they hand back, then retry (read-only actions still run)",
+	"NOT_CONTROLLER":   "another agent controls this box; ask its owner to hand it off (Handoff), or open a view door",
+	"VIEW_ONLY":        "a view door cannot write; open a control door",
+	"BAD_INPUT":        "check the input against the action's schema (Describe, or Kinds)",
+	"NO_SUCH_ACTION":   "list the kind's actions with Describe or Kinds",
+	"ACTION_TIMEOUT":   "the action ran past its timeout; split the work into smaller actions",
+	"ENGINE_RESTARTED": "the engine died and was restarted with the scene replayed; retry the action",
+	"TOO_LARGE":        "ask for less: read with offset and length, or write a smaller file",
+	"BAD_PATH":         "use a relative path under files/ with one of the kind's extensions, no .. and no symlink out",
+	"ENGINE_ERROR":     "the engine refused the input; fix it from the message (nothing was journaled)",
+	"JOURNAL_FULL":     "the engine journal is full: tx reset, then rebuild the scene from a script in files/",
+	"ENGINE_MISMATCH":  "the box's engine would not start or lacks a tool; upgrade the box",
+	"KIND_MISMATCH":    "the box's disk was made for another kind version; upgrade the box",
+	"AMBIGUOUS":        "add Nth (0-based) or Exact: true, or use a ref from a snapshot",
+	"DIALOG_OPEN":      "answer it with Dialog (Accept true or false, PromptText for a prompt), then retry",
+	"HUMAN_NEEDED":     "call AskHuman with a reason and wait until the person hands back; never try to solve or get around it",
+}
+
+// apiError builds the error of a non-2xx answer: {code, message|error, hint?},
+// {error}, or plain text.
+func apiError(status int, raw []byte) *ApiError {
 	var e struct {
-		Error string `json:"error"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Error   string `json:"error"`
+		Hint    string `json:"hint"`
 	}
-	if json.Unmarshal(raw, &e) == nil && e.Error != "" {
-		return e.Error
+	if json.Unmarshal(raw, &e) == nil && (e.Code != "" || e.Message != "" || e.Error != "") {
+		msg := e.Message
+		if msg == "" {
+			msg = e.Error
+		}
+		if msg == "" {
+			msg = e.Code
+		}
+		if e.Hint == "" {
+			e.Hint = ErrorHints[e.Code]
+		}
+		return &ApiError{Status: status, Message: msg, Code: e.Code, Hint: e.Hint}
 	}
 	if t := strings.TrimSpace(string(raw)); t != "" {
-		return t
+		return &ApiError{Status: status, Message: t}
 	}
-	return "request failed"
+	return &ApiError{Status: status, Message: "request failed"}
 }

@@ -87,6 +87,28 @@ kl.Volumes.SetTag(kloudlite.SetTag{Owner: "acme", Name: "api-home", Tag: "base",
 kl.Volumes.DeleteTag(kloudlite.DeleteTag{Owner: "acme", Name: "api-home", Tag: "wip-auth"})
 ```
 
+## Tool boxes (Go)
+
+A tool box runs one engine (kind `forma`, 3D modeling) in a VM of its own. Actions go through a door; the SDK opens it for you.
+
+```go
+tb := kl.ToolBoxes
+tb.Create(kloudlite.CreateToolBox{Box: "acme/cad", Kind: "forma"})
+r, _ := tb.Eval(kloudlite.EvalForma{Box: "acme/cad", Code: "cube(1)", Out: []string{"a.png"}}) // r["images"][0]["png"] is base64
+tb.Export(kloudlite.ExportForma{Box: "acme/cad", Path: "out/plate.step"}) // answers "paths"
+step, _ := tb.Download(kloudlite.ToolBoxFile{Box: "acme/cad", Path: "out/plate.step"})
+src, _ := tb.EmbedURL(kloudlite.EmbedToolBox{Box: "acme/cad"}) // an iframe src; it posts kode:toolbox:* messages
+```
+
+A refusal is an `*ApiError` with `Code` and `Hint` (the server's, else the one in `kloudlite.ErrorHints`):
+
+```go
+var e *kloudlite.ApiError
+if errors.As(err, &e) && e.Code == "RUNNING_LIMIT" { fmt.Println(e.Hint) }
+```
+
+Browser sandboxes have typed helpers too (`Snapshot`, `Click`, `Type`, `WaitFor`, `AskHuman`, ...); a `Target` is a `Ref`, `Text` or `Point`.
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).
