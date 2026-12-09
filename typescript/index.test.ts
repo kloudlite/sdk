@@ -2,6 +2,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ApiError, Kloudlite } from "./index.ts";
 
 type Seen = { method: string; path: string; auth?: string; body: any };
@@ -12,7 +15,7 @@ async function fake(handler: Handler) {
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     let raw = "";
     for await (const c of req) raw += c;
-    const s = { method: req.method!, path: req.url!, auth: req.headers.authorization, body: raw ? JSON.parse(raw) : undefined };
+    const s = { method: req.method!, path: req.url!, auth: req.headers.authorization, body: raw ? (raw[0] === "{" || raw[0] === "[" ? JSON.parse(raw) : raw) : undefined };
     seen.push(s);
     const [status, out] = handler(s);
     res.writeHead(status, { "content-type": "application/json" }).end(out === undefined ? "" : JSON.stringify(out));
@@ -142,5 +145,58 @@ test("box capabilities: api routes, the boxwork door and the files door", async 
   assert.deepEqual([last().path, last().body], ["/boxwork/vol-1/mail/send", { to: ["a@b.c"], subject: "hi", text: "yo" }]);
   await f.kl.boxes.grep({ box: "docs", pattern: "todo", limit: 5 });
   assert.deepEqual([f.seen[f.seen.length - 2].body, last().method, last().path], [{ mode: "read" }, "GET", "/files/vol-1/grep?pattern=todo&limit=5"]);
+  f.close();
+});
+
+test("the login is the kode config file, after arguments and the environment", () => {
+  const saved = { ...process.env };
+  const dir = mkdtempSync(join(tmpdir(), "kode-"));
+  const write = (doc: object) => writeFileSync(join(dir, "config.json"), JSON.stringify(doc));
+  for (const k of Object.keys(process.env)) if (/^(KODE_|KLOUDLITE_)/.test(k) || k === "XDG_CONFIG_HOME") delete process.env[k];
+  process.env.KODE_CONFIG_DIR = dir;
+  try {
+    write({ api: "https://x.test/", token: "tok", expires_at: "2999-01-01T00:00:00Z", username: "u" });
+    const c = new Kloudlite() as any;
+    assert.deepEqual([c.baseUrl, c.token], ["https://x.test", "tok"]);
+    process.env.KODE_URL = "https://env.test";
+    process.env.KODE_TOKEN = "envtok";
+    assert.deepEqual([(new Kloudlite() as any).baseUrl, (new Kloudlite() as any).token], ["https://env.test", "envtok"]);
+    assert.equal((new Kloudlite({ token: "arg" }) as any).token, "arg");
+    delete process.env.KODE_URL;
+    delete process.env.KODE_TOKEN;
+    write({ api: "https://dev.kloudlite.io", token: "tok", expires_at: "2999-01-01T00:00:00Z" });
+    assert.equal((new Kloudlite() as any).baseUrl, "https://dev.kodespace.io");
+    write({ api: "https://x.test", token: "tok", expires_at: "2001-01-01T00:00:00Z" });
+    assert.throws(() => new Kloudlite(), /expired.*kode login/);
+    rmSync(join(dir, "config.json"));
+    assert.throws(() => new Kloudlite(), /run kode login/);
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+});
+
+test("file methods go through the files door with the right mode and route", async () => {
+  let base = "";
+  const f = await fake((s) => (s.path.endsWith("/files") ? [200, { url: `${base}/files/vol-1`, token: "door" }] : [200, { entries: [], next_cursor: null, upload: "u1" }]));
+  base = f.base;
+  const b = f.kl.boxes;
+  await b.write({ box: "docs", path: "/a.txt", data: "hi", makeParents: true });
+  await b.mkdir({ box: "docs", path: "/d", parents: true });
+  await b.move({ box: "docs", src: "/a", dst: "/b" });
+  await b.rm({ box: "docs", path: "/d", recursive: true });
+  await b.ls({ box: "docs", path: "/" });
+  await b.stat({ box: "docs", path: "/a" });
+  const calls = f.seen.filter((s) => s.path.startsWith("/files/vol-1")).map((s) => [s.method, s.path, s.body]);
+  assert.deepEqual(calls, [
+    ["PUT", "/files/vol-1/content?path=%2Fa.txt&mkdirs=true", "hi"],
+    ["POST", "/files/vol-1/mkdir", { path: "/d", parents: true }],
+    ["POST", "/files/vol-1/move", { from: "/a", to: "/b", overwrite: false }],
+    ["DELETE", "/files/vol-1/content?path=%2Fd&recursive=true", undefined],
+    ["GET", "/files/vol-1/list?path=%2F", undefined],
+    ["GET", "/files/vol-1/stat?path=%2Fa", undefined],
+  ]);
+  assert.deepEqual(f.seen.filter((s) => s.path.endsWith("/files")).map((s) => s.body.mode), ["write", "write", "write", "write", "read", "read"]);
+  assert.ok(f.seen.filter((s) => s.path.startsWith("/files/vol-1")).every((s) => s.auth === "Bearer door"));
   f.close();
 });

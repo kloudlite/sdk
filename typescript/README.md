@@ -7,7 +7,7 @@ npm install @kloudlite/sdk
 ```ts
 import { Kloudlite } from "@kloudlite/sdk";
 
-const kl = new Kloudlite(); // uses the credentials of `kloudlite login`
+const kl = new Kloudlite(); // uses the login of `kode login`
 ```
 
 A snapshot push is a storage commit; a tag names one and moves only when asked:
@@ -19,6 +19,10 @@ await kl.volumes.describe({ owner: "acme", name: "api-home", description: "API d
 await kl.volumes.setTag({ owner: "acme", name: "api-home", tag: "base", version: 4 });
 await kl.volumes.deleteTag({ owner: "acme", name: "api-home", tag: "wip-auth" });
 ```
+
+## Login
+
+The clients use the login of `kode`: run `kode login` once and a client needs no arguments. The origin and the token come from the first source that has each: the argument, then `KODE_URL` and `KODE_TOKEN`, then `api` and `token` in `config.json` in `~/.config/kode` (`KODE_CONFIG_DIR` moves the folder). A missing or expired login stops with an error that says to run `kode login`.
 
 ## Tool boxes
 
@@ -68,4 +72,13 @@ const b = kl.boxes;
 await b.enable({ box: "notes", capability: "data" });
 const r = await b.dataQuery({ box: "notes", sql: "select count(*) from 'sales.csv'" });
 const hits = await b.grep({ box: "notes", pattern: "TODO", limit: 20 });
+```
+
+A box's files are `ls`, `stat`, `read`, `readText`, `write`, `mkdir`, `move`, `rm`, `download` and `upload`:
+
+```ts
+await b.write({ box: "notes", path: "docs/a.txt", data: "hello", makeParents: true });
+const text = await b.readText({ box: "notes", path: "docs/a.txt" });
+await b.upload({ box: "notes", localPath: "./report.pdf", path: "docs/report.pdf" }); // streams; over 64 MiB in chunks
+await b.download({ box: "notes", path: "docs/report.pdf", localPath: "./copy.pdf" });
 ```

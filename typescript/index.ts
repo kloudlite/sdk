@@ -9,14 +9,15 @@
  * ever has to remember argument order:
  *
  *     import { Kloudlite } from "./index.ts";
- *     const kl = new Kloudlite();   // the login of `kloudlite`; see "Discovery" below
+ *     const kl = new Kloudlite();   // the login of `kode`; see "Discovery" below
  *     const workspaces = await kl.workspaces.list();
  *
  * Discovery: the API origin and the token each come from the first source that has one:
- * 1. the options `baseUrl` / `token`; 2. the environment `KLOUDLITE_URL` / `KLOUDLITE_TOKEN`;
- * 3. `api` / `token` in `config.json` in `KLOUDLITE_CONFIG_DIR`, else `~/.config/kloudlite`.
- * `/v1` is added to the origin. With no token the constructor throws an Error carrying
- * `no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login`.
+ * 1. the options `baseUrl` / `token`; 2. the environment `KODE_URL` / `KODE_TOKEN` (`KLOUDLITE_URL` /
+ * `KLOUDLITE_TOKEN` still work); 3. `api` / `token` in the `kode` login, `config.json` in `KODE_CONFIG_DIR`
+ * (`KLOUDLITE_CONFIG_DIR` still works), else `$XDG_CONFIG_HOME/kode`, else `~/.config/kode`.
+ * `/v1` is added to the origin. With no token, or an expired login, the constructor throws an Error
+ * carrying `no Kode login: pass token=, set KODE_TOKEN, or run kode login`.
  *
  * Option names are camelCase everywhere (`quotaGb`, `snapshot`, `timeoutS`); the
  * SDK maps them onto whatever the wire spells (`quota_gb`, `snapshot_id`,
@@ -29,12 +30,17 @@ if (typeof fetch !== "function" || typeof AbortSignal?.timeout !== "function") {
 
 export const VERSION = "0.9.0";
 const USER_AGENT = `kloudlite-sdk-typescript/${VERSION}`;
-const NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login";
+const NO_LOGIN = "no Kode login: pass token=, set KODE_TOKEN, or run kode login";
+const EXPIRED = "the Kode login has expired: run kode login";
+/** The CLI moved its api here; a saved login against the old host is read as the new one (kode config.rs MOVED). */
+const MOVED_API: Record<string, string> = { "https://dev.kloudlite.io": "https://dev.kodespace.io" };
+const FILES_PUT_MAX = 64 * 1024 * 1024; // one PUT body at most; a larger file goes up in chunks
+const FILES_CHUNK = 16 * 1024 * 1024;
 
 export interface KloudliteOptions {
-  /** The API origin. Absent: `KLOUDLITE_URL`, else `api` in the `kloudlite` login's config.json. */
+  /** The API origin. Absent: `KODE_URL`, else `api` in the `kode` login's config.json. */
   baseUrl?: string;
-  /** A CLI token. Absent: `KLOUDLITE_TOKEN`, else `token` in config.json. */
+  /** A CLI token. Absent: `KODE_TOKEN`, else `token` in config.json. */
   token?: string;
   /** Per-request timeout in milliseconds. Default 30 000. */
   timeoutMs?: number;
@@ -99,20 +105,26 @@ interface Raw {
 
 type Mod = Record<string, (...a: unknown[]) => unknown>;
 
-/** `config.json` of the `kloudlite` login; `{}` when it is absent, unreadable or not an object. */
+/** `config.json` of the `kode` login; `{}` when it is absent, unreadable or not an object; an expired login throws. */
 function login(env: Record<string, string | undefined>): { api?: string; token?: string } {
+  let doc: { api?: string; token?: string; expires_at?: string };
   try {
     const proc = (globalThis as { process?: { getBuiltinModule?: (n: string) => Mod } }).process;
     const fs = proc?.getBuiltinModule?.("node:fs");
     const os = proc?.getBuiltinModule?.("node:os");
     const path = proc?.getBuiltinModule?.("node:path");
     if (!fs || !os || !path) return {};
-    const dir = env.KLOUDLITE_CONFIG_DIR || (path.join as (...p: string[]) => string)((os.homedir as () => string)(), ".config", "kloudlite");
-    const doc = JSON.parse((fs.readFileSync as (p: string, e: string) => string)((path.join as (...p: string[]) => string)(dir, "config.json"), "utf8"));
-    return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : {};
+    const join = path.join as (...p: string[]) => string;
+    // The CLI's rule (bins/kode/src/config.rs): KODE_CONFIG_DIR, else $XDG_CONFIG_HOME/kode, else ~/.config/kode.
+    const dir = env.KODE_CONFIG_DIR || env.KLOUDLITE_CONFIG_DIR || (env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, "kode") : join((os.homedir as () => string)(), ".config", "kode"));
+    doc = JSON.parse((fs.readFileSync as (p: string, e: string) => string)(join(dir, "config.json"), "utf8"));
   } catch {
     return {};
   }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return {};
+  if (doc.token && typeof doc.expires_at === "string" && Date.parse(doc.expires_at) <= Date.now()) throw new Error(EXPIRED);
+  if (typeof doc.api === "string") doc.api = MOVED_API[doc.api.replace(/\/+$/, "")] ?? doc.api;
+  return doc;
 }
 
 export class Kloudlite {
@@ -134,15 +146,15 @@ export class Kloudlite {
 
   constructor(opts: KloudliteOptions = {}) {
     const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
-    let base = opts.baseUrl || env.KLOUDLITE_URL;
-    let token = opts.token || env.KLOUDLITE_TOKEN;
+    let base = opts.baseUrl || env.KODE_URL || env.KLOUDLITE_URL;
+    let token = opts.token || env.KODE_TOKEN || env.KLOUDLITE_TOKEN;
     if (!base || !token) {
       const cfg = login(env);
       base = base || (typeof cfg.api === "string" ? cfg.api : undefined);
       token = token || (typeof cfg.token === "string" ? cfg.token : undefined);
     }
     if (!token) throw new Error(NO_LOGIN);
-    if (!base) throw new Error("no Kloudlite API URL: pass baseUrl, set KLOUDLITE_URL, or run kloudlite login");
+    if (!base) throw new Error("no Kode API URL: pass baseUrl, set KODE_URL, or run kode login");
     base = base.replace(/\/+$/, "");
     this.baseUrl = base.endsWith("/v1") ? base.slice(0, -3) : base; // paths carry /v1
     this.token = token;
@@ -1202,6 +1214,92 @@ export class Boxes {
 
   unpack({ box, path, to }: BoxRef & { path: string; to: string }) {
     return this.work("write", box, "POST", "/unpack", { path, to }, {}, "files");
+  }
+
+  // Files: the box's own folder, through the files door (`/list`, `/content`, ...).
+
+  /** `{entries: [{name, type, size, ...}], next_cursor}`; every page is followed, so `next_cursor` is null. */
+  async ls({ box, path = "/" }: BoxRef & { path?: string }) {
+    const entries: unknown[] = [];
+    let cursor: string | undefined;
+    do {
+      const r = await this.work<{ entries?: unknown[]; next_cursor?: string | null }>("read", box, "GET", "/list", undefined, { path, cursor }, "files");
+      entries.push(...(r.entries ?? []));
+      cursor = r.next_cursor || undefined;
+    } while (cursor);
+    return { entries, next_cursor: null };
+  }
+
+  stat({ box, path }: BoxRef & { path: string }) {
+    return this.work("read", box, "GET", "/stat", undefined, { path }, "files");
+  }
+
+  /** A file's bytes. */
+  async read({ box, path }: BoxRef & { path: string }): Promise<Uint8Array> {
+    return new Uint8Array(await (await this.file("read", box, "GET", "/content", { path })).arrayBuffer());
+  }
+
+  async readText({ box, path }: BoxRef & { path: string }): Promise<string> {
+    return new TextDecoder().decode(await this.read({ box, path }));
+  }
+
+  /** Create or replace a file from bytes or a string, up to 64 MiB (`upload` takes more): `{path, size, etag}`. */
+  async write({ box, path, data, makeParents = false }: BoxRef & { path: string; data: string | Uint8Array; makeParents?: boolean }) {
+    const body = typeof data === "string" ? new TextEncoder().encode(data) : data;
+    if (body.length > FILES_PUT_MAX) throw new Error("write takes at most 64 MiB; use upload for a larger file");
+    return (await this.file("write", box, "PUT", "/content", { path, mkdirs: makeParents || undefined }, body)).json();
+  }
+
+  mkdir({ box, path, parents = false }: BoxRef & { path: string; parents?: boolean }) {
+    return this.work("write", box, "POST", "/mkdir", { path, parents }, {}, "files");
+  }
+
+  move({ box, src, dst, overwrite = false }: BoxRef & { src: string; dst: string; overwrite?: boolean }) {
+    return this.work("write", box, "POST", "/move", { from: src, to: dst, overwrite }, {}, "files");
+  }
+
+  async rm({ box, path, recursive = false }: BoxRef & { path: string; recursive?: boolean }): Promise<void> {
+    await this.file("write", box, "DELETE", "/content", { path, recursive: recursive || undefined });
+  }
+
+  /** Stream a file to `localPath` (Node 22.3+ or Bun); returns the byte count. */
+  async download({ box, path, localPath }: BoxRef & { path: string; localPath: string }): Promise<number> {
+    const resp = await this.file("read", box, "GET", "/content", { path }, undefined, false);
+    const proc = (globalThis as { process?: { getBuiltinModule?: (n: string) => any } }).process; // eslint-disable-line @typescript-eslint/no-explicit-any
+    const fs = proc?.getBuiltinModule?.("node:fs");
+    const stream = proc?.getBuiltinModule?.("node:stream");
+    const sp = proc?.getBuiltinModule?.("node:stream/promises");
+    if (!fs || !stream || !sp) throw new Error("download needs Node 22.3 or later, or Bun");
+    await sp.pipeline(stream.Readable.fromWeb(resp.body), fs.createWriteStream(localPath));
+    return fs.statSync(localPath).size as number;
+  }
+
+  /** Stream `localPath` up (Node 22.3+ or Bun). Up to 64 MiB is one PUT; a larger file goes up in 16 MiB chunks
+   * (`POST /uploads`, `PUT /uploads/{id}?offset=`, `POST /uploads/{id}/commit`). */
+  async upload({ box, localPath, path, makeParents = true }: BoxRef & { localPath: string; path: string; makeParents?: boolean }) {
+    const fs = (globalThis as { process?: { getBuiltinModule?: (n: string) => any } }).process?.getBuiltinModule?.("node:fs"); // eslint-disable-line @typescript-eslint/no-explicit-any
+    if (!fs?.openAsBlob) throw new Error("upload needs Node 22.3 or later, or Bun");
+    const blob: Blob = await fs.openAsBlob(localPath);
+    if (blob.size <= FILES_PUT_MAX) {
+      return (await this.file("write", box, "PUT", "/content", { path, mkdirs: makeParents || undefined }, blob, false)).json();
+    }
+    const { upload } = await this.work<{ upload: string }>("write", box, "POST", "/uploads", {}, { path, size: blob.size }, "files");
+    for (let off = 0; off < blob.size; off += FILES_CHUNK) {
+      await this.file("write", box, "PUT", `/uploads/${upload}`, { offset: off }, blob.slice(off, off + FILES_CHUNK), false);
+    }
+    return this.work("write", box, "POST", `/uploads/${upload}/commit`, {}, {}, "files");
+  }
+
+  /** A raw request to the files door; `timed` false for a streamed body, which has no overall limit. */
+  private async file(mode: "read" | "write", box: string, method: string, path: string, query: Query, body?: Uint8Array | Blob, timed = true): Promise<Response> {
+    const door = await this.at<{ url: string; token: string }>("POST", box, "/files", { mode });
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(query)) if (v !== undefined) q.set(k, String(v));
+    const headers: Record<string, string> = { "User-Agent": USER_AGENT, Authorization: `Bearer ${door.token}` };
+    if (body !== undefined) headers["Content-Type"] = "application/octet-stream";
+    const resp = await fetch(`${door.url}${path}${q.toString() ? `?${q}` : ""}`, { method, headers, body: body as BodyInit | undefined, signal: timed ? AbortSignal.timeout(30_000) : undefined });
+    if (!resp.ok) throw apiError(resp.status, await resp.text());
+    return resp;
   }
 
   browserStart({ box }: BoxRef) {

@@ -2,14 +2,15 @@
 //
 // Auth is a Bearer token (a CLI token). Every module hangs off the one client:
 //
-//   Kloudlite kl = new Kloudlite();   // import io.kloudlite.Kloudlite; the login of `kloudlite`; see "Discovery" below
+//   Kloudlite kl = new Kloudlite();   // import io.kloudlite.Kloudlite; the login of `kode`; see "Discovery" below
 //   String workspaces = kl.workspaces().list(null);
 //
 // Discovery: the API origin and the token each come from the first source that has one:
-// 1. Options.baseUrl() / Options.token(); 2. the environment KLOUDLITE_URL / KLOUDLITE_TOKEN;
-// 3. "api" / "token" in config.json in KLOUDLITE_CONFIG_DIR, else ~/.config/kloudlite. "/v1" is
-// added to the origin. With no token the constructor throws IllegalStateException carrying the
-// sentence "no Kloudlite login: pass token(), set KLOUDLITE_TOKEN, or run kloudlite login".
+// 1. Options.baseUrl() / Options.token(); 2. the environment KODE_URL / KODE_TOKEN (KLOUDLITE_URL /
+// KLOUDLITE_TOKEN still work); 3. "api" / "token" in the `kode` login, config.json in KODE_CONFIG_DIR
+// (KLOUDLITE_CONFIG_DIR still works), else $XDG_CONFIG_HOME/kode, else ~/.config/kode. "/v1" is added
+// to the origin. With no token, or an expired login, the constructor throws IllegalStateException
+// carrying the sentence "no Kode login: pass token(), set KODE_TOKEN, or run kode login".
 //
 // Java has no named arguments, so no call ever takes two inputs by position unless both are
 // plain names (get("acme/dev"), connect("dev", "shop")): every other method takes ONE params
@@ -51,7 +52,12 @@ import java.util.stream.StreamSupport;
 
 public class Kloudlite {
     public static final String VERSION = "0.9.0";
-    static final String NO_LOGIN = "no Kloudlite login: pass token(), set KLOUDLITE_TOKEN, or run kloudlite login";
+    static final String NO_LOGIN = "no Kode login: pass token(), set KODE_TOKEN, or run kode login";
+    static final String EXPIRED = "the Kode login has expired: run kode login";
+    /** The CLI moved its api here; a saved login against the old host is read as the new one (kode config.rs MOVED). */
+    private static final Map<String, String> MOVED_API = Map.of("https://dev.kloudlite.io", "https://dev.kodespace.io");
+    private static final long FILES_PUT_MAX = 64L * 1024 * 1024; // one PUT body at most; a larger file goes up in chunks
+    private static final int FILES_CHUNK = 16 * 1024 * 1024;
 
     static {
         String v = System.getProperty("java.specification.version", "0");
@@ -131,24 +137,41 @@ public class Kloudlite {
     private final BrowserSandboxes browserSandboxes = new BrowserSandboxes();
     private final ToolBoxes toolBoxes = new ToolBoxes();
 
-    /** The login of {@code kloudlite}: argument-free discovery. */
+    /** The login of {@code kode}: argument-free discovery. */
     public Kloudlite() {
         this(new Options());
     }
 
     public Kloudlite(Options opts) {
+        this(opts, System::getenv, System.getProperty("user.home"));
+    }
+
+    /** {@code env} and {@code home} are parameters so a test can point discovery at a scratch folder. */
+    Kloudlite(Options opts, java.util.function.UnaryOperator<String> env, String home) {
         String url = blankToNull(opts.baseUrl), tok = blankToNull(opts.token);
-        if (url == null) url = blankToNull(System.getenv("KLOUDLITE_URL"));
-        if (tok == null) tok = blankToNull(System.getenv("KLOUDLITE_TOKEN"));
+        if (url == null) url = first(env, "KODE_URL", "KLOUDLITE_URL");
+        if (tok == null) tok = first(env, "KODE_TOKEN", "KLOUDLITE_TOKEN");
+        boolean expired = false;
         if (url == null || tok == null) {
-            Map<String, Object> cfg = login();
-            if (url == null) url = blankToNull(text(cfg.get("api")));
-            if (tok == null) tok = blankToNull(text(cfg.get("token")));
+            Map<String, Object> cfg = login(env, home);
+            if (url == null) {
+                url = blankToNull(text(cfg.get("api")));
+                if (url != null) url = MOVED_API.getOrDefault(url.replaceAll("/+$", ""), url);
+            }
+            if (tok == null && (tok = blankToNull(text(cfg.get("token")))) != null) {
+                String exp = text(cfg.get("expires_at"));
+                try {
+                    expired = exp != null && !java.time.Instant.parse(exp).isAfter(java.time.Instant.now());
+                } catch (java.time.format.DateTimeParseException e) {
+                    expired = false;
+                }
+            }
         }
         if (tok == null) throw new IllegalStateException(NO_LOGIN);
+        if (expired) throw new IllegalStateException(EXPIRED);
         if (url == null) {
             throw new IllegalStateException(
-                "no Kloudlite API URL: pass baseUrl(), set KLOUDLITE_URL, or run kloudlite login");
+                "no Kode API URL: pass baseUrl(), set KODE_URL, or run kode login");
         }
         url = url.replaceAll("/+$", "");
         this.baseUrl = url.endsWith("/v1") ? url.substring(0, url.length() - 3) : url; // paths carry /v1
@@ -160,10 +183,21 @@ public class Kloudlite {
         return v == null || v.isEmpty() ? null : v;
     }
 
-    /** {@code config.json} of the {@code kloudlite} login; empty when it is absent or unreadable. */
-    private static Map<String, Object> login() {
-        String dir = blankToNull(System.getenv("KLOUDLITE_CONFIG_DIR"));
-        Path p = dir != null ? Path.of(dir) : Path.of(System.getProperty("user.home"), ".config", "kloudlite");
+    private static String first(java.util.function.UnaryOperator<String> env, String... names) {
+        for (String n : names) {
+            String v = blankToNull(env.apply(n));
+            if (v != null) return v;
+        }
+        return null;
+    }
+
+    /**
+     * {@code config.json} of the {@code kode} login, from the CLI's folder (bins/kode/src/config.rs):
+     * KODE_CONFIG_DIR, else $XDG_CONFIG_HOME/kode, else ~/.config/kode. Empty when absent or unreadable.
+     */
+    private static Map<String, Object> login(java.util.function.UnaryOperator<String> env, String home) {
+        String dir = first(env, "KODE_CONFIG_DIR", "KLOUDLITE_CONFIG_DIR"), xdg = first(env, "XDG_CONFIG_HOME");
+        Path p = dir != null ? Path.of(dir) : xdg != null ? Path.of(xdg, "kode") : Path.of(home, ".config", "kode");
         try {
             return JsonReader.parsed(Files.readString(p.resolve("config.json")));
         } catch (IOException | RuntimeException e) {
@@ -1414,6 +1448,119 @@ public class Kloudlite {
             return work("write", box, "POST", "/unpack", obj("path", need(path, "path"), "to", need(to, "to")), true);
         }
 
+        // Files: the box's own folder, through the files door (/list, /content, ...).
+
+        /** {@code {entries: [{name, type, size, ...}], next_cursor}}: one page of up to 1000; see {@link #ls(String, String, String)}. */
+        public String ls(String box, String path) throws IOException, InterruptedException {
+            return ls(box, path, null);
+        }
+
+        /** The page after {@code cursor} (the last answer's {@code next_cursor}); null is the first page. */
+        public String ls(String box, String path, String cursor) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/list", "path", need(path, "path"), "cursor", cursor), null, true);
+        }
+
+        public String stat(String box, String path) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/stat", "path", need(path, "path")), null, true);
+        }
+
+        /** A file's bytes. */
+        public byte[] read(String box, String path) throws IOException, InterruptedException {
+            HttpResponse<java.io.InputStream> r = file("read", box, "GET", withQuery("/content", "path", need(path, "path")), null, false);
+            try (java.io.InputStream in = r.body()) {
+                return in.readAllBytes();
+            }
+        }
+
+        public String readText(String box, String path) throws IOException, InterruptedException {
+            return new String(read(box, path), StandardCharsets.UTF_8);
+        }
+
+        /** Create or replace a file, up to 64 MiB ({@link #upload} takes more): {@code {path, size, etag}}. */
+        public String write(String box, String path, byte[] data, boolean makeParents) throws IOException, InterruptedException {
+            if (need(data, "data").length > FILES_PUT_MAX) {
+                throw new IllegalArgumentException("write takes at most 64 MiB; use upload for a larger file");
+            }
+            return bodyText(file("write", box, "PUT", withQuery("/content", "path", need(path, "path"), "mkdirs", makeParents ? "true" : null),
+                HttpRequest.BodyPublishers.ofByteArray(data), false));
+        }
+
+        public String write(String box, String path, String data, boolean makeParents) throws IOException, InterruptedException {
+            return write(box, path, need(data, "data").getBytes(StandardCharsets.UTF_8), makeParents);
+        }
+
+        public String mkdir(String box, String path, boolean parents) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/mkdir", new Json().str("path", need(path, "path")).bool("parents", parents).toString(), true);
+        }
+
+        /** Rename {@code src} to {@code dst}; an existing {@code dst} is a 409. */
+        public String move(String box, String src, String dst) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/move", new Json().str("from", need(src, "src")).str("to", need(dst, "dst")).toString(), true);
+        }
+
+        /** Delete a file or an empty folder; {@code recursive} also a folder with content. */
+        public void rm(String box, String path, boolean recursive) throws IOException, InterruptedException {
+            file("write", box, "DELETE", withQuery("/content", "path", need(path, "path"), "recursive", recursive ? "true" : null), null, false)
+                .body().close();
+        }
+
+        /** Stream a file to {@code localPath}; answers the byte count. */
+        public long download(String box, String path, String localPath) throws IOException, InterruptedException {
+            HttpResponse<java.io.InputStream> r = file("read", box, "GET", withQuery("/content", "path", need(path, "path")), null, true);
+            try (java.io.InputStream in = r.body()) {
+                return Files.copy(in, Path.of(need(localPath, "localPath")), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+
+        /**
+         * Stream {@code localPath} up. Up to 64 MiB is one PUT; a larger file goes up in 16 MiB chunks
+         * ({@code POST /uploads}, {@code PUT /uploads/{id}?offset=}, {@code POST /uploads/{id}/commit}).
+         */
+        public String upload(String box, String localPath, String path) throws IOException, InterruptedException {
+            Path local = Path.of(need(localPath, "localPath"));
+            long size = Files.size(local);
+            if (size <= FILES_PUT_MAX) {
+                return bodyText(file("write", box, "PUT", withQuery("/content", "path", need(path, "path"), "mkdirs", "true"),
+                    HttpRequest.BodyPublishers.ofFile(local), true));
+            }
+            String id = field(work("write", box, "POST", withQuery("/uploads", "path", need(path, "path"), "size", Long.toString(size)), "{}", true), "upload");
+            try (java.io.InputStream in = Files.newInputStream(local)) {
+                for (long off = 0; off < size; ) {
+                    byte[] chunk = in.readNBytes((int) Math.min(FILES_CHUNK, size - off));
+                    file("write", box, "PUT", withQuery("/uploads/" + id, "offset", Long.toString(off)),
+                        HttpRequest.BodyPublishers.ofByteArray(chunk), true).body().close();
+                    off += chunk.length;
+                }
+            }
+            return work("write", box, "POST", "/uploads/" + id + "/commit", "{}", true);
+        }
+
+        private String bodyText(HttpResponse<java.io.InputStream> r) throws IOException {
+            try (java.io.InputStream in = r.body()) {
+                return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            }
+        }
+
+        /** A raw request to the files door; {@code stream} drops the time limit. A non-2xx answer is an ApiException. */
+        private HttpResponse<java.io.InputStream> file(String mode, String box, String method, String path,
+                HttpRequest.BodyPublisher body, boolean stream) throws IOException, InterruptedException {
+            String door = api("POST", path(box, "/files"), obj("mode", mode));
+            HttpRequest.Builder b = HttpRequest.newBuilder()
+                .uri(URI.create(field(door, "url") + path))
+                .header("User-Agent", "kloudlite-sdk-java/" + VERSION)
+                .header("Authorization", "Bearer " + field(door, "token"))
+                .method(method, body == null ? HttpRequest.BodyPublishers.noBody() : body);
+            if (body != null) b.header("Content-Type", "application/octet-stream");
+            if (!stream) b.timeout(Duration.ofSeconds(30));
+            HttpResponse<java.io.InputStream> r = http.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
+            if (r.statusCode() < 200 || r.statusCode() > 299) {
+                try (java.io.InputStream in = r.body()) {
+                    throw apiError(r.statusCode(), new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                }
+            }
+            return r;
+        }
+
         public String browserStart(String box) throws IOException, InterruptedException {
             return api("POST", path(box, "/browser/start"), null);
         }
@@ -1527,7 +1674,7 @@ public class Kloudlite {
             return work("read", box, "GET", withQuery("/media/job", "id", need(jobId, "jobId")), null, false);
         }
 
-        private static Json media(String path, String to, Long height) {
+        private Json media(String path, String to, Long height) {
             return new Json().str("path", need(path, "path")).str("to", to).num("height", height);
         }
 
@@ -1729,7 +1876,7 @@ public class Kloudlite {
                 .send(method, path, body);
         }
 
-        private static String str(Long n) {
+        private String str(Long n) {
             return n == null ? null : n.toString();
         }
 

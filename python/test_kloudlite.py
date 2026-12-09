@@ -1,10 +1,13 @@
 """Run: python3 -m unittest. A fake api and box door on 127.0.0.1."""
 import base64
 import json
+import os
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import kloudlite
 from kloudlite import ApiError, Kloudlite
 
 
@@ -17,7 +20,7 @@ class Fake:
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 s = {"method": self.command, "path": self.path, "auth": self.headers.get("Authorization"),
-                     "body": json.loads(raw) if raw else None}
+                     "body": (json.loads(raw) if raw[:1] in (b"{", b"[") else raw.decode()) if raw else None}
                 fake.seen.append(s)
                 status, out = handler(s)
                 data = json.dumps(out).encode()
@@ -181,6 +184,101 @@ class BoxCapabilityTest(unittest.TestCase):
         door, call = self.f.seen[-2:]
         self.assertEqual(door["body"], {"mode": "read"})
         self.assertEqual((call["method"], call["path"]), ("GET", "/files/vol-1/grep?pattern=todo&limit=5"))
+
+
+class LoginTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.saved = dict(os.environ)
+        for k in list(os.environ):
+            if k.startswith(("KODE_", "KLOUDLITE_")) or k == "XDG_CONFIG_HOME":
+                del os.environ[k]
+        os.environ["KODE_CONFIG_DIR"] = self.dir
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved)
+
+    def login(self, **doc):
+        with open(os.path.join(self.dir, "config.json"), "w") as f:
+            json.dump(doc, f)
+
+    def test_the_kode_login_file_is_the_last_source(self):
+        self.login(api="https://x.test/", token="tok", expires_at="2999-01-01T00:00:00Z", username="u")
+        c = Kloudlite()
+        self.assertEqual((c.base_url, c._token), ("https://x.test", "tok"))
+
+    def test_env_beats_the_file_and_arguments_beat_env(self):
+        self.login(api="https://x.test", token="tok", expires_at="2999-01-01T00:00:00Z")
+        os.environ.update(KODE_URL="https://env.test", KODE_TOKEN="envtok")
+        self.assertEqual((Kloudlite().base_url, Kloudlite()._token), ("https://env.test", "envtok"))
+        self.assertEqual(Kloudlite(token="arg")._token, "arg")
+
+    def test_xdg_config_home_names_the_kode_folder(self):
+        del os.environ["KODE_CONFIG_DIR"]
+        os.environ["XDG_CONFIG_HOME"] = self.dir
+        os.mkdir(os.path.join(self.dir, "kode"))
+        self.dir = os.path.join(self.dir, "kode")
+        self.login(api="https://x.test", token="tok", expires_at="2999-01-01T00:00:00Z")
+        self.assertEqual(Kloudlite()._token, "tok")
+
+    def test_the_retired_host_reads_as_its_new_one(self):
+        self.login(api="https://dev.kloudlite.io", token="tok", expires_at="2999-01-01T00:00:00Z")
+        self.assertEqual(Kloudlite().base_url, "https://dev.kodespace.io")
+
+    def test_missing_or_expired_login_says_run_kode_login(self):
+        with self.assertRaisesRegex(RuntimeError, "run kode login"):
+            Kloudlite()
+        self.login(api="https://x.test", token="tok", expires_at="2001-01-01T00:00:00Z")
+        with self.assertRaisesRegex(RuntimeError, "expired.*kode login"):
+            Kloudlite()
+
+
+class BoxFilesTest(unittest.TestCase):
+    def setUp(self):
+        def handler(s):
+            if s["path"].startswith("/v1/boxes/docs/files"):
+                return 200, {"url": self.f.base + "/files/vol-1", "token": "dt"}
+            return 200, {"entries": [], "next_cursor": None, "upload": "u1"}
+        self.f = Fake(handler)
+        self.b = self.f.kl.boxes
+
+    def tearDown(self):
+        self.f.close()
+
+    def test_calls_go_through_the_door_with_the_right_mode_and_route(self):
+        b = self.b
+        b.write(box="docs", path="/a.txt", data="hi", make_parents=True)
+        b.mkdir(box="docs", path="/d", parents=True)
+        b.move(box="docs", src="/a", dst="/b")
+        b.rm(box="docs", path="/d", recursive=True)
+        b.ls(box="docs", path="/")
+        b.stat(box="docs", path="/a")
+        b.read(box="docs", path="/a")
+        calls = [(s["method"], s["path"], s["body"]) for s in self.f.seen if "/files/vol-1" in s["path"]]
+        self.assertEqual(calls, [
+            ("PUT", "/files/vol-1/content?path=%2Fa.txt&mkdirs=true", "hi"),
+            ("POST", "/files/vol-1/mkdir", {"path": "/d", "parents": True}),
+            ("POST", "/files/vol-1/move", {"from": "/a", "to": "/b", "overwrite": False}),
+            ("DELETE", "/files/vol-1/content?path=%2Fd&recursive=true", None),
+            ("GET", "/files/vol-1/list?path=%2F", None),
+            ("GET", "/files/vol-1/stat?path=%2Fa", None),
+            ("GET", "/files/vol-1/content?path=%2Fa", None)])
+        modes = [s["body"]["mode"] for s in self.f.seen if s["path"].endswith("/files")]
+        self.assertEqual(modes, ["write", "write", "write", "write", "read", "read", "read"])
+        self.assertTrue(all(s["auth"] == "Bearer dt" for s in self.f.seen if "/files/vol-1" in s["path"]))
+
+    def test_a_large_upload_goes_up_in_chunks(self):
+        kloudlite.FILES_PUT_MAX, kloudlite.FILES_CHUNK = 4, 4
+        self.addCleanup(lambda: setattr(kloudlite, "FILES_PUT_MAX", 64 << 20))
+        self.addCleanup(lambda: setattr(kloudlite, "FILES_CHUNK", 16 << 20))
+        p = os.path.join(tempfile.mkdtemp(), "u")
+        open(p, "wb").write(b"abcdefghij")
+        self.b.upload(box="docs", local_path=p, path="/big")
+        paths = [s["path"] for s in self.f.seen if "/uploads" in s["path"]]
+        self.assertEqual(paths, ["/files/vol-1/uploads?path=%2Fbig&size=10"] + [f"/files/vol-1/uploads/u1?offset={o}" for o in (0, 4, 8)]
+                         + ["/files/vol-1/uploads/u1/commit"])
+        self.assertEqual([s["body"] for s in self.f.seen if "?offset=" in s["path"]], ["abcd", "efgh", "ij"])
 
 
 if __name__ == "__main__":

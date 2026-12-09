@@ -3,16 +3,17 @@
 //
 // Auth is a Bearer token (a CLI token). Every module hangs off the one client:
 //
-//	kl := kloudlite.New(kloudlite.Options{}) // the login of `kloudlite`; see below
+//	kl := kloudlite.New(kloudlite.Options{}) // the login of `kode`; see below
 //	workspaces, err := kl.Workspaces.List("")
 //
 // Discovery: the API origin and the token each come from the first source that
-// has one: 1. Options.BaseURL / Options.Token; 2. the environment KLOUDLITE_URL /
-// KLOUDLITE_TOKEN; 3. "api" / "token" in config.json in KLOUDLITE_CONFIG_DIR,
-// else ~/.config/kloudlite. "/v1" is added to the origin. New returns a single
-// value, so a missing login is not returned there: the first call on the client
-// answers an error carrying "no Kloudlite login: pass token=, set
-// KLOUDLITE_TOKEN, or run kloudlite login" (see Client.Err).
+// has one: 1. Options.BaseURL / Options.Token; 2. the environment KODE_URL /
+// KODE_TOKEN (KLOUDLITE_URL / KLOUDLITE_TOKEN still work); 3. "api" / "token" in
+// the `kode` login, config.json in KODE_CONFIG_DIR (KLOUDLITE_CONFIG_DIR still
+// works), else $XDG_CONFIG_HOME/kode, else ~/.config/kode. "/v1" is added to the
+// origin. New returns a single value, so a missing or expired login is not
+// returned there: the first call on the client answers an error carrying "no
+// Kode login: pass token=, set KODE_TOKEN, or run kode login" (see Client.Err).
 //
 // No call takes two inputs by position. A method whose only input is the
 // resource itself takes that one string (Get(workspace)); everything else takes ONE
@@ -39,7 +40,10 @@ import (
 const Version = "0.9.0"
 
 // NoLogin is the error of a client with no token.
-const NoLogin = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
+const NoLogin = "no Kode login: pass token=, set KODE_TOKEN, or run kode login"
+
+// Expired is the error of a client whose saved login has run out.
+const Expired = "the Kode login has expired: run kode login"
 
 // ErrNotImplemented is what the parts of the API this SDK does not carry answer.
 var ErrNotImplemented = errors.New("not implemented")
@@ -95,12 +99,28 @@ type Options struct {
 	Timeout time.Duration
 }
 
-// login reads config.json of the `kloudlite` login; empty when absent or unreadable.
+// firstEnv is the first of the named variables that is set and not empty.
+func firstEnv(names ...string) string {
+	for _, n := range names {
+		if v := os.Getenv(n); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// login reads config.json of the `kode` login, from the CLI's folder
+// (bins/kode/src/config.rs): KODE_CONFIG_DIR, else $XDG_CONFIG_HOME/kode, else
+// ~/.config/kode. Empty when absent or unreadable.
 func login() map[string]any {
-	dir := os.Getenv("KLOUDLITE_CONFIG_DIR")
+	dir := firstEnv("KODE_CONFIG_DIR", "KLOUDLITE_CONFIG_DIR")
 	if dir == "" {
-		home, _ := os.UserHomeDir()
-		dir = filepath.Join(home, ".config", "kloudlite")
+		if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
+			dir = filepath.Join(x, "kode")
+		} else {
+			home, _ := os.UserHomeDir()
+			dir = filepath.Join(home, ".config", "kode")
+		}
 	}
 	var doc map[string]any
 	if raw, err := os.ReadFile(filepath.Join(dir, "config.json")); err == nil {
@@ -108,6 +128,9 @@ func login() map[string]any {
 	}
 	return doc
 }
+
+// movedAPI is where the CLI moved a retired api host; a saved login against the old one reads as the new.
+var movedAPI = map[string]string{"https://dev.kloudlite.io": "https://dev.kodespace.io"}
 
 // New makes a client, discovering what Options leaves empty.
 func New(opts Options) *Client {
@@ -117,18 +140,27 @@ func New(opts Options) *Client {
 	}
 	base, token := opts.BaseURL, opts.Token
 	if base == "" {
-		base = os.Getenv("KLOUDLITE_URL")
+		base = firstEnv("KODE_URL", "KLOUDLITE_URL")
 	}
 	if token == "" {
-		token = os.Getenv("KLOUDLITE_TOKEN")
+		token = firstEnv("KODE_TOKEN", "KLOUDLITE_TOKEN")
 	}
+	expired := false
 	if base == "" || token == "" {
 		cfg := login()
 		if s, _ := cfg["api"].(string); base == "" {
 			base = s
+			if to, ok := movedAPI[strings.TrimRight(s, "/")]; ok {
+				base = to
+			}
 		}
-		if s, _ := cfg["token"].(string); token == "" {
+		if s, _ := cfg["token"].(string); token == "" && s != "" {
 			token = s
+			if exp, _ := cfg["expires_at"].(string); exp != "" {
+				if t, err := time.Parse(time.RFC3339, exp); err == nil && !t.After(time.Now()) {
+					expired = true
+				}
+			}
 		}
 	}
 	base = strings.TrimSuffix(strings.TrimRight(base, "/"), "/v1") // paths carry /v1
@@ -136,8 +168,10 @@ func New(opts Options) *Client {
 	switch {
 	case token == "":
 		c.err = errors.New(NoLogin)
+	case expired:
+		c.err = errors.New(Expired)
 	case base == "":
-		c.err = errors.New("no Kloudlite API URL: pass BaseURL, set KLOUDLITE_URL, or run kloudlite login")
+		c.err = errors.New("no Kode API URL: pass BaseURL, set KODE_URL, or run kode login")
 	}
 	c.Workspaces = &Workspaces{c}
 	c.Environments = &Environments{c}

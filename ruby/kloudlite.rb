@@ -4,14 +4,15 @@
 # Auth is a Bearer token (a CLI token). Every module hangs off the one client:
 #
 #   require_relative "kloudlite"
-#   kl = Kloudlite::Client.new   # the login of `kloudlite`; see "Discovery" below
+#   kl = Kloudlite::Client.new   # the login of `kode`; see "Discovery" below
 #   workspaces = kl.workspaces.list
 #
 # Discovery: the API origin and the token each come from the first source that has one:
-# 1. the keywords base_url: / token:; 2. the environment KLOUDLITE_URL / KLOUDLITE_TOKEN;
-# 3. "api" / "token" in config.json in KLOUDLITE_CONFIG_DIR, else ~/.config/kloudlite. "/v1" is
-# added to the origin. With no token the constructor raises RuntimeError carrying the sentence
-# "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login".
+# 1. the keywords base_url: / token:; 2. the environment KODE_URL / KODE_TOKEN (KLOUDLITE_URL /
+# KLOUDLITE_TOKEN still work); 3. "api" / "token" in the `kode` login, config.json in KODE_CONFIG_DIR
+# (KLOUDLITE_CONFIG_DIR still works), else $XDG_CONFIG_HOME/kode, else ~/.config/kode. "/v1" is
+# added to the origin. With no token, or an expired login, the constructor raises RuntimeError
+# carrying the sentence "no Kode login: pass token=, set KODE_TOKEN, or run kode login".
 #
 # Every public method takes KEYWORD arguments, so no caller has to remember an order; a
 # resource is always the keyword named after it (workspace:, environment:, netgroup:,
@@ -22,13 +23,20 @@ raise LoadError, "kloudlite.rb needs Ruby 3.0 or later, found #{RUBY_VERSION}" i
 require "json"
 require "net/http"
 require "securerandom"
+require "time"
 require "timeout"
 require "uri"
 
 module Kloudlite
   VERSION = "0.9.0"
   USER_AGENT = "kloudlite-sdk-ruby/#{VERSION}".freeze
-  NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
+  NO_LOGIN = "no Kode login: pass token=, set KODE_TOKEN, or run kode login"
+  EXPIRED = "the Kode login has expired: run kode login"
+  # The CLI moved its api here; a saved login against the old host is read as the new one (kode config.rs MOVED).
+  MOVED_API = { "https://dev.kloudlite.io" => "https://dev.kodespace.io" }.freeze
+  FILES_PUT_MAX = 64 * 1024 * 1024 # one PUT body at most; a larger file goes up in chunks
+  FILES_CHUNK = 16 * 1024 * 1024
+  FILES_TIMEOUT = 30
 
   # What to do about each code a tool box or browser sandbox answers in {code, message, hint?},
   # when the server sends no hint of its own.
@@ -118,15 +126,19 @@ module Kloudlite
                 :boxes, :mcp_servers, :browser_sandboxes, :tool_boxes
 
     def initialize(base_url: nil, token: nil, timeout: 30)
-      base_url = presence(base_url) || presence(ENV["KLOUDLITE_URL"])
-      token = presence(token) || presence(ENV["KLOUDLITE_TOKEN"])
+      base_url = presence(base_url) || presence(ENV["KODE_URL"]) || presence(ENV["KLOUDLITE_URL"])
+      token = presence(token) || presence(ENV["KODE_TOKEN"]) || presence(ENV["KLOUDLITE_TOKEN"])
+      expired = false
       if base_url.nil? || token.nil?
         cfg = login
-        base_url ||= presence(cfg["api"])
-        token ||= presence(cfg["token"])
+        base_url ||= presence(MOVED_API.fetch(cfg["api"].to_s.sub(%r{/+\z}, ""), cfg["api"]))
+        if token.nil? && (token = presence(cfg["token"]))
+          expired = cfg["expires_at"].is_a?(String) && (Time.iso8601(cfg["expires_at"]) <= Time.now rescue false)
+        end
       end
       raise RuntimeError, NO_LOGIN if token.nil?
-      raise RuntimeError, "no Kloudlite API URL: pass base_url=, set KLOUDLITE_URL, or run kloudlite login" if base_url.nil?
+      raise RuntimeError, EXPIRED if expired
+      raise RuntimeError, "no Kode API URL: pass base_url=, set KODE_URL, or run kode login" if base_url.nil?
 
       @base_url = base_url.sub(%r{/+\z}, "").sub(%r{/v1\z}, "") # paths carry /v1
       @token = token
@@ -179,9 +191,12 @@ module Kloudlite
       v.nil? || v.to_s.empty? ? nil : v.to_s
     end
 
-    # config.json of the `kloudlite` login; {} when it is absent or unreadable.
+    # config.json of the `kode` login; {} when it is absent or unreadable. The folder is the CLI's
+    # (bins/kode/src/config.rs): KODE_CONFIG_DIR, else $XDG_CONFIG_HOME/kode, else ~/.config/kode.
     def login
-      dir = presence(ENV["KLOUDLITE_CONFIG_DIR"]) || File.join(Dir.home, ".config", "kloudlite")
+      xdg = presence(ENV["XDG_CONFIG_HOME"])
+      dir = presence(ENV["KODE_CONFIG_DIR"]) || presence(ENV["KLOUDLITE_CONFIG_DIR"]) ||
+            File.join(xdg || File.join(Dir.home, ".config"), "kode")
       doc = JSON.parse(File.read(File.join(dir, "config.json")))
       doc.is_a?(Hash) ? doc : {}
     rescue SystemCallError, IOError, JSON::ParserError, ArgumentError
@@ -1072,6 +1087,84 @@ module Kloudlite
       work("write", box, "POST", "/search/reset", {})
     end
 
+    # Files: the box's own folder, through the files door (/list, /content, ...).
+
+    # { "entries" => [{ "name", "type", "size", ... }], "next_cursor" => nil }; every page is followed.
+    def ls(box:, path: "/")
+      entries = []
+      cursor = nil
+      loop do
+        r = work("read", box, "GET", "/list", nil, query: { path: path, cursor: cursor }, svc: "files")
+        entries.concat(r["entries"] || [])
+        cursor = r["next_cursor"]
+        return { "entries" => entries, "next_cursor" => nil } if cursor.nil? || cursor.empty?
+      end
+    end
+
+    def stat(box:, path:)
+      work("read", box, "GET", "/stat", nil, query: { path: path }, svc: "files")
+    end
+
+    # A file's bytes (a binary String).
+    def read(box:, path:)
+      file("read", box, "GET", "/content", { path: path }).body.to_s.b
+    end
+
+    def read_text(box:, path:)
+      read(box: box, path: path).force_encoding(Encoding::UTF_8)
+    end
+
+    # Create or replace a file from a String, up to 64 MiB (upload takes more): { "path", "size", "etag" }.
+    def write(box:, path:, data:, make_parents: false)
+      data = data.to_s.b
+      raise ArgumentError, "write takes at most 64 MiB; use upload for a larger file" if data.bytesize > FILES_PUT_MAX
+      json(file("write", box, "PUT", "/content", { path: path, mkdirs: (make_parents || nil) }, body: data))
+    end
+
+    def mkdir(box:, path:, parents: false)
+      work("write", box, "POST", "/mkdir", { path: path, parents: parents }, svc: "files")
+    end
+
+    def move(box:, src:, dst:, overwrite: false)
+      work("write", box, "POST", "/move", { from: src, to: dst, overwrite: overwrite }, svc: "files")
+    end
+
+    def rm(box:, path:, recursive: false)
+      file("write", box, "DELETE", "/content", { path: path, recursive: (recursive || nil) })
+      nil
+    end
+
+    # Stream a file to +local_path+; returns the byte count.
+    def download(box:, path:, local_path:)
+      n = 0
+      File.open(local_path, "wb") do |f|
+        file("read", box, "GET", "/content", { path: path }, stream: true) do |resp|
+          resp.read_body { |chunk| n += f.write(chunk) }
+        end
+      end
+      n
+    end
+
+    # Stream +local_path+ up. Up to 64 MiB is one PUT; a larger file goes up in 16 MiB chunks
+    # (POST /uploads, PUT /uploads/{id}?offset=, POST /uploads/{id}/commit).
+    def upload(box:, local_path:, path:, make_parents: true)
+      size = File.size(local_path)
+      File.open(local_path, "rb") do |f|
+        if size <= FILES_PUT_MAX
+          return json(file("write", box, "PUT", "/content", { path: path, mkdirs: (make_parents || nil) },
+                           body_stream: f, length: size, stream: true))
+        end
+        id = work("write", box, "POST", "/uploads", {}, query: { path: path, size: size }, svc: "files")["upload"]
+        off = 0
+        while off < size
+          chunk = f.read(FILES_CHUNK)
+          file("write", box, "PUT", "/uploads/#{id}", { offset: off }, body: chunk, stream: true)
+          off += chunk.bytesize
+        end
+        work("write", box, "POST", "/uploads/#{id}/commit", {}, svc: "files")
+      end
+    end
+
     private
 
     # Call a box's files door: POST /files for +mode+, then +path+ under its url, moved to /boxwork/
@@ -1081,6 +1174,36 @@ module Kloudlite
       base = svc == "files" ? door["url"] : door["url"].sub("/files/", "/boxwork/")
       q = URI.encode_www_form(query.compact)
       Ide.new(url: base, token: door["token"]).__send__(:http, method, q.empty? ? path : "#{path}?#{q}", body&.compact)
+    end
+
+    def json(resp)
+      resp.body.nil? || resp.body.empty? ? nil : JSON.parse(resp.body)
+    end
+
+    # A raw request to the files door for a body (+body+ String or +body_stream+ IO). The Net::HTTP
+    # response of a 2xx, ApiError otherwise; +stream+ drops the read time limit and yields the
+    # response before its body is read.
+    def file(mode, box, method, path, query = {}, body: nil, body_stream: nil, length: nil, stream: false, &block)
+      door = at("POST", box, "/files", body: { mode: mode })
+      uri = URI.parse(door["url"] + path)
+      q = query.compact
+      uri.query = URI.encode_www_form(q) unless q.empty?
+      req = Net::HTTP.const_get(method.capitalize).new(uri)
+      req["User-Agent"] = USER_AGENT
+      req["Authorization"] = "Bearer #{door["token"]}"
+      if body || body_stream
+        req["Content-Type"] = "application/octet-stream"
+        body ? req.body = body : (req.body_stream = body_stream)
+        req["Content-Length"] = (length || body.bytesize).to_s
+      end
+      Net::HTTP.start(uri.hostname, uri.port, use_ssl: uri.scheme == "https", open_timeout: FILES_TIMEOUT,
+                      read_timeout: stream ? nil : FILES_TIMEOUT) do |http|
+        http.request(req) do |resp|
+          raise Client.api_error(resp.code.to_i, resp.body) unless resp.is_a?(Net::HTTPSuccess)
+          block ? block.call(resp) : resp.body # read the body now: it is gone once the request returns
+          return resp
+        end
+      end
     end
 
     def at(method, box, tail = "", body: nil, query: {})

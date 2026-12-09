@@ -2,6 +2,7 @@
 require "minitest/autorun"
 require "socket"
 require "json"
+require "tmpdir"
 require_relative "kloudlite"
 
 class FakeServer
@@ -37,7 +38,7 @@ class FakeServer
       headers[k.downcase] = v.strip
     end
     raw = (n = headers["content-length"].to_i) > 0 ? sock.read(n) : ""
-    s = { method: method, path: path, auth: headers["authorization"], body: raw.empty? ? nil : JSON.parse(raw) }
+    s = { method: method, path: path, auth: headers["authorization"], body: raw.empty? ? nil : (raw.start_with?("{", "[") ? JSON.parse(raw) : raw) }
     @seen << s
     status, out = handler.call(s)
     data = out.nil? ? "" : JSON.generate(out)
@@ -168,5 +169,115 @@ class KloudliteTest < Minitest::Test
     b.grep(box: "docs", pattern: "todo", limit: 5)
     assert_equal({ "mode" => "read" }, f.seen[-2][:body])
     assert_equal ["GET", "/files/vol-1/grep?pattern=todo&limit=5"], f.seen.last.values_at(:method, :path)
+  end
+end
+
+class LoginTest < Minitest::Test
+  KEYS = %w[KODE_URL KODE_TOKEN KLOUDLITE_URL KLOUDLITE_TOKEN KLOUDLITE_CONFIG_DIR XDG_CONFIG_HOME KODE_CONFIG_DIR].freeze
+
+  def setup
+    @saved = KEYS.to_h { |k| [k, ENV[k]] }
+    KEYS.each { |k| ENV.delete(k) }
+    @dir = Dir.mktmpdir
+    ENV["KODE_CONFIG_DIR"] = @dir
+  end
+
+  def teardown
+    @saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+    FileUtils.remove_entry(@dir)
+  end
+
+  def login(doc)
+    File.write(File.join(@dir, "config.json"), JSON.generate(doc))
+  end
+
+  def test_the_kode_login_file_is_the_last_source
+    login(api: "https://x.test/", token: "tok", expires_at: "2999-01-01T00:00:00Z", username: "u")
+    c = Kloudlite::Client.new
+    assert_equal ["https://x.test", "tok"], [c.instance_variable_get(:@base_url), c.instance_variable_get(:@token)]
+  end
+
+  def test_env_beats_the_file_and_arguments_beat_env
+    login(api: "https://x.test", token: "tok", expires_at: "2999-01-01T00:00:00Z")
+    ENV["KODE_URL"] = "https://env.test"
+    ENV["KODE_TOKEN"] = "envtok"
+    c = Kloudlite::Client.new
+    assert_equal ["https://env.test", "envtok"], [c.instance_variable_get(:@base_url), c.instance_variable_get(:@token)]
+    assert_equal "arg", Kloudlite::Client.new(token: "arg").instance_variable_get(:@token)
+  end
+
+  def test_xdg_config_home_names_the_kode_folder
+    ENV.delete("KODE_CONFIG_DIR")
+    ENV["XDG_CONFIG_HOME"] = @dir
+    FileUtils.mkdir_p(File.join(@dir, "kode"))
+    File.write(File.join(@dir, "kode", "config.json"), JSON.generate(api: "https://x.test", token: "tok", expires_at: "2999-01-01T00:00:00Z"))
+    assert_equal "tok", Kloudlite::Client.new.instance_variable_get(:@token)
+  end
+
+  def test_the_retired_host_reads_as_its_new_one
+    login(api: "https://dev.kloudlite.io", token: "tok", expires_at: "2999-01-01T00:00:00Z")
+    assert_equal "https://dev.kodespace.io", Kloudlite::Client.new.instance_variable_get(:@base_url)
+  end
+
+  def test_missing_or_expired_login_says_run_kode_login
+    assert_match(/run kode login/, assert_raises(RuntimeError) { Kloudlite::Client.new }.message)
+    login(api: "https://x.test", token: "tok", expires_at: "2001-01-01T00:00:00Z")
+    assert_match(/expired.*kode login/, assert_raises(RuntimeError) { Kloudlite::Client.new }.message)
+  end
+end
+
+class BoxFilesTest < Minitest::Test
+  def test_file_calls_go_through_the_door_with_the_right_mode_and_route
+    base = nil
+    f = FakeServer.new do |s|
+      s[:path].end_with?("/files") ? [200, { "url" => "#{base}/files/vol-1", "token" => "door" }] : [200, { "entries" => [], "upload" => "u1" }]
+    end
+    base = f.base
+    b = Kloudlite::Client.new(base_url: base, token: "t0").boxes
+    b.write(box: "docs", path: "/a.txt", data: "hi", make_parents: true)
+    b.mkdir(box: "docs", path: "/d", parents: true)
+    b.move(box: "docs", src: "/a", dst: "/b")
+    b.rm(box: "docs", path: "/d", recursive: true)
+    b.ls(box: "docs", path: "/")
+    b.stat(box: "docs", path: "/a")
+    calls = f.seen.select { |s| s[:path].start_with?("/files/vol-1") }
+    assert_equal [
+      ["PUT", "/files/vol-1/content?path=%2Fa.txt&mkdirs=true", "hi"],
+      ["POST", "/files/vol-1/mkdir", { "path" => "/d", "parents" => true }],
+      ["POST", "/files/vol-1/move", { "from" => "/a", "to" => "/b", "overwrite" => false }],
+      ["DELETE", "/files/vol-1/content?path=%2Fd&recursive=true", nil],
+      ["GET", "/files/vol-1/list?path=%2F", nil],
+      ["GET", "/files/vol-1/stat?path=%2Fa", nil]
+    ], calls.map { |s| s.values_at(:method, :path, :body) }
+    assert_equal %w[write write write write read read], f.seen.select { |s| s[:path].end_with?("/files") }.map { |s| s[:body]["mode"] }
+    assert(calls.all? { |s| s[:auth] == "Bearer door" })
+  ensure
+    f&.close
+  end
+
+  def test_a_large_upload_goes_up_in_chunks
+    base = nil
+    f = FakeServer.new do |s|
+      s[:path].end_with?("/files") ? [200, { "url" => "#{base}/files/vol-1", "token" => "door" }] : [200, { "upload" => "u1" }]
+    end
+    base = f.base
+    b = Kloudlite::Client.new(base_url: base, token: "t0").boxes
+    p = File.join(Dir.mktmpdir, "u")
+    File.binwrite(p, "abcdefghij")
+    stub = ->(name, v) { Kloudlite.send(:remove_const, name); Kloudlite.const_set(name, v) }
+    stub.call(:FILES_PUT_MAX, 4)
+    stub.call(:FILES_CHUNK, 4)
+    begin
+      b.upload(box: "docs", local_path: p, path: "/big")
+    ensure
+      stub.call(:FILES_PUT_MAX, 64 * 1024 * 1024)
+      stub.call(:FILES_CHUNK, 16 * 1024 * 1024)
+    end
+    ups = f.seen.select { |s| s[:path].include?("/uploads") }
+    assert_equal ["POST /files/vol-1/uploads?path=%2Fbig&size=10", "PUT /files/vol-1/uploads/u1?offset=0", "PUT /files/vol-1/uploads/u1?offset=4",
+                  "PUT /files/vol-1/uploads/u1?offset=8", "POST /files/vol-1/uploads/u1/commit"], ups.map { |s| "#{s[:method]} #{s[:path]}" }
+    assert_equal %w[abcd efgh ij], ups.select { |s| s[:path].include?("offset") }.map { |s| s[:body] }
+  ensure
+    f&.close
   end
 end

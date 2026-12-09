@@ -21,6 +21,10 @@ The full manual is at <https://dev.kloudlite.io/docs>.
 | Ruby       | copy `ruby/kloudlite.rb` into your project                          |
 | Java       | copy `java/Kloudlite.java` into your project                        |
 
+## Login
+
+The clients use the login of `kode`: run `kode login` once and a client needs no arguments. The origin and the token come from the first source that has each: the argument, then `KODE_URL` and `KODE_TOKEN`, then `api` and `token` in `config.json` in `~/.config/kode` (`KODE_CONFIG_DIR` moves the folder). A missing or expired login stops with an error that says to run `kode login`.
+
 ## Every input is named
 
 No call depends on argument order: keyword arguments in Python and Ruby, one
@@ -111,6 +115,15 @@ b := kl.Boxes
 b.Enable("notes", "data", kloudlite.BoxCode{})
 r, _ := b.DataQuery("notes", "select count(*) from 'sales.csv'", nil)
 hits, _ := b.Grep("notes", "TODO", map[string]any{"limit": 20})
+```
+
+A box's files are `Ls`, `Stat`, `Read`, `Write`, `Mkdir`, `Move`, `Rm`, `Download` and `Upload`:
+
+```go
+b.Write("notes", "docs/a.txt", []byte("hello"), true) // true: make the folders
+text, _ := b.ReadText("notes", "docs/a.txt")
+b.Upload("notes", "./report.pdf", "docs/report.pdf") // streams; over 64 MiB in chunks
+b.Download("notes", "docs/report.pdf", "./copy.pdf")
 ```
 
 A refusal is an `*ApiError` with `Code` and `Hint` (the server's, else the one in `kloudlite.ErrorHints`):

@@ -4,14 +4,16 @@ Auth is a Bearer token (a CLI token). Every module hangs off the one client::
 
     from kloudlite import Kloudlite
 
-    kl = Kloudlite()   # the login of `kloudlite`; see "Discovery" below
+    kl = Kloudlite()   # the login of `kode`; see "Discovery" below
     workspaces = kl.workspaces.list()
 
 Discovery: the API origin and the token each come from the first source that has one:
-1. the arguments ``base_url=`` / ``token=``; 2. the environment ``KLOUDLITE_URL`` /
-``KLOUDLITE_TOKEN``; 3. ``api`` / ``token`` in ``config.json`` in ``KLOUDLITE_CONFIG_DIR``, else
-``~/.config/kloudlite``. ``/v1`` is added to the origin. With no token the constructor raises
-``RuntimeError`` carrying the sentence ``no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login``.
+1. the arguments ``base_url=`` / ``token=``; 2. the environment ``KODE_URL`` / ``KODE_TOKEN``
+(``KLOUDLITE_URL`` / ``KLOUDLITE_TOKEN`` still work); 3. ``api`` / ``token`` in the ``kode`` login,
+``config.json`` in ``KODE_CONFIG_DIR`` (``KLOUDLITE_CONFIG_DIR`` still works), else
+``$XDG_CONFIG_HOME/kode``, else ``~/.config/kode``. ``/v1`` is added to the origin. With no token, or
+an expired login, the constructor raises ``RuntimeError`` carrying the sentence
+``no Kode login: pass token=, set KODE_TOKEN, or run kode login``.
 
 Every public call takes its inputs BY NAME (keyword-only), so no caller ever has to remember
 argument order.
@@ -27,10 +29,12 @@ if sys.version_info < (3, 9):  # asyncio.to_thread; annotations stay lazy, so th
 import asyncio
 import base64
 import contextlib
+import datetime
 import functools
 import json
 import math
 import os
+import shutil
 import time
 import urllib.error
 import urllib.parse
@@ -41,7 +45,12 @@ __all__ = ["Kloudlite", "ApiError", "CapsuleTerminated", "ERROR_HINTS"]
 
 VERSION = "0.9.0"
 USER_AGENT = f"kloudlite-sdk-python/{VERSION}"
-NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
+NO_LOGIN = "no Kode login: pass token=, set KODE_TOKEN, or run kode login"
+EXPIRED = "the Kode login has expired: run kode login"
+# The CLI moved its api here; a saved login against the old host is read as the new one (kode config.rs MOVED).
+MOVED_API = {"https://dev.kloudlite.io": "https://dev.kodespace.io"}
+FILES_PUT_MAX = 64 * 1024 * 1024  # one PUT body at most; a larger file goes up in chunks
+FILES_CHUNK = 16 * 1024 * 1024
 
 
 # What to do about each error code, when the server sends no ``hint`` of its own.
@@ -82,23 +91,43 @@ class ApiError(Exception):
         self.hint = hint
 
 
+def _config_dir() -> str:
+    """The CLI's rule (``bins/kode/src/config.rs``): ``KODE_CONFIG_DIR``, else ``$XDG_CONFIG_HOME/kode``, else ``~/.config/kode``."""
+    env = os.environ
+    d = env.get("KODE_CONFIG_DIR") or env.get("KLOUDLITE_CONFIG_DIR")
+    if d:
+        return d
+    if env.get("XDG_CONFIG_HOME"):
+        return os.path.join(env["XDG_CONFIG_HOME"], "kode")
+    return os.path.join(os.path.expanduser("~"), ".config", "kode")
+
+
 def _login() -> dict:
-    """``config.json`` of the ``kloudlite`` login; {} when it is absent or unreadable."""
-    d = os.environ.get("KLOUDLITE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".config", "kloudlite")
+    """``config.json`` of the ``kode`` login; {} when it is absent or unreadable. An expired login raises."""
     try:
-        with open(os.path.join(d, "config.json")) as f:
+        with open(os.path.join(_config_dir(), "config.json")) as f:
             doc = json.load(f)
-        return doc if isinstance(doc, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(doc, dict):
+        return {}
+    exp = doc.get("expires_at")
+    if doc.get("token") and isinstance(exp, str) and exp:
+        try:
+            if datetime.datetime.fromisoformat(exp.replace("Z", "+00:00")) <= datetime.datetime.now(datetime.timezone.utc):
+                raise RuntimeError(EXPIRED)
+        except ValueError:
+            pass
+    doc["api"] = MOVED_API.get(str(doc.get("api", "")).rstrip("/"), doc.get("api"))
+    return doc
 
 
 class Kloudlite:
     def __init__(self, *, base_url: str | None = None, token: str | None = None,
                  timeout: float = 30.0):
         env, cfg = os.environ, None
-        base_url = base_url or env.get("KLOUDLITE_URL")
-        token = token or env.get("KLOUDLITE_TOKEN")
+        base_url = base_url or env.get("KODE_URL") or env.get("KLOUDLITE_URL")
+        token = token or env.get("KODE_TOKEN") or env.get("KLOUDLITE_TOKEN")
         if not base_url or not token:
             cfg = _login()
             base_url = base_url or cfg.get("api")
@@ -106,7 +135,7 @@ class Kloudlite:
         if not token:
             raise RuntimeError(NO_LOGIN)
         if not base_url:
-            raise RuntimeError("no Kloudlite API URL: pass base_url=, set KLOUDLITE_URL, or run kloudlite login")
+            raise RuntimeError("no Kode API URL: pass base_url=, set KODE_URL, or run kode login")
         base_url = base_url.rstrip("/")
         self.base_url = base_url[:-3] if base_url.endswith("/v1") else base_url  # paths carry /v1
         self._token = token
@@ -832,6 +861,88 @@ class Boxes:
 
     def unpack(self, *, box: str, path: str, to: str):
         return self._work(box, "write", "POST", "/unpack", {"path": path, "to": to}, svc="files")
+
+    # ── files: the box's own folder, through the files door (``/list``, ``/content``, ...) ──────
+
+    def ls(self, *, box: str, path: str = "/"):
+        """``{entries: [{name, type, size, ...}], next_cursor}``; every page is followed, so ``next_cursor`` is None."""
+        entries, cursor = [], None
+        while True:
+            r = self._work(box, "read", "GET", "/list", query={"path": path, "cursor": cursor}, svc="files")
+            entries += r.get("entries") or []
+            cursor = r.get("next_cursor")
+            if not cursor:
+                return {"entries": entries, "next_cursor": None}
+
+    def stat(self, *, box: str, path: str):
+        return self._work(box, "read", "GET", "/stat", query={"path": path}, svc="files")
+
+    def read(self, *, box: str, path: str) -> bytes:
+        with self._file(box, "read", "GET", "/content", {"path": path}) as r:
+            return r.read()
+
+    def read_text(self, *, box: str, path: str, encoding: str = "utf-8") -> str:
+        return self.read(box=box, path=path).decode(encoding)
+
+    def write(self, *, box: str, path: str, data, make_parents: bool = False):
+        """Create or replace a file from ``bytes`` or ``str``; up to 64 MiB (use :meth:`upload` for more).
+        ``{path, size, etag}``."""
+        if isinstance(data, str):
+            data = data.encode()
+        if len(data) > FILES_PUT_MAX:
+            raise ValueError("write takes at most 64 MiB; use upload for a larger file")
+        with self._file(box, "write", "PUT", "/content", {"path": path, "mkdirs": "true" if make_parents else None},
+                        data=data) as r:
+            return json.loads(r.read() or "null")
+
+    def mkdir(self, *, box: str, path: str, parents: bool = False):
+        return self._work(box, "write", "POST", "/mkdir", {"path": path, "parents": parents}, svc="files")
+
+    def move(self, *, box: str, src: str, dst: str, overwrite: bool = False):
+        return self._work(box, "write", "POST", "/move", {"from": src, "to": dst, "overwrite": overwrite}, svc="files")
+
+    def rm(self, *, box: str, path: str, recursive: bool = False):
+        with self._file(box, "write", "DELETE", "/content",
+                        {"path": path, "recursive": "true" if recursive else None}):
+            return None
+
+    def download(self, *, box: str, path: str, local_path: str):
+        """Stream a file to ``local_path``; returns the byte count."""
+        with self._file(box, "read", "GET", "/content", {"path": path}) as r, open(local_path, "wb") as f:
+            return shutil.copyfileobj(r, f, 1 << 20) or f.tell()
+
+    def upload(self, *, box: str, local_path: str, path: str, make_parents: bool = True):
+        """Stream ``local_path`` up. Up to 64 MiB is one PUT; a larger file goes up in 16 MiB chunks
+        (``POST /uploads``, ``PUT /uploads/{id}?offset=``, ``POST /uploads/{id}/commit``)."""
+        size = os.path.getsize(local_path)
+        with open(local_path, "rb") as f:
+            if size <= FILES_PUT_MAX:
+                with self._file(box, "write", "PUT", "/content",
+                                {"path": path, "mkdirs": "true" if make_parents else None}, data=f, length=size) as r:
+                    return json.loads(r.read() or "null")
+            up = self._work(box, "write", "POST", "/uploads?" + urllib.parse.urlencode({"path": path, "size": size}),
+                            {}, svc="files")["upload"]
+            off = 0
+            while off < size:
+                chunk = f.read(FILES_CHUNK)
+                with self._file(box, "write", "PUT", f"/uploads/{up}", {"offset": off}, data=chunk):
+                    pass
+                off += len(chunk)
+            return self._work(box, "write", "POST", f"/uploads/{up}/commit", {}, svc="files")
+
+    def _file(self, box: str, mode: str, method: str, path: str, query: dict, data=None, length: int | None = None):
+        """An open response of the files door for a raw body (bytes or a file object); ApiError on non-2xx."""
+        d = self._at("POST", box, "/files", body={"mode": mode})
+        q = urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+        headers = {"User-Agent": USER_AGENT, "Authorization": f"Bearer {d['token']}"}
+        if data is not None:
+            headers["Content-Type"] = "application/octet-stream"
+            headers["Content-Length"] = str(len(data) if length is None else length)
+        req = urllib.request.Request(d["url"] + path + (f"?{q}" if q else ""), data=data, headers=headers, method=method)
+        try:
+            return urllib.request.urlopen(req, timeout=self._c._timeout)
+        except urllib.error.HTTPError as e:
+            raise _api_error(e.code, e.read()) from None
 
     def browser_start(self, *, box: str):
         return self._at("POST", box, "/browser/start")

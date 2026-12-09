@@ -207,6 +207,84 @@ public class KloudliteTest {
         }
     }
 
+    static void loginIsTheKodeConfigFile() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("kode");
+        java.util.Map<String, String> env = new java.util.HashMap<>();
+        env.put("KODE_CONFIG_DIR", dir.toString());
+        java.util.function.UnaryOperator<String> e = env::get;
+        Kloudlite.Options none = new Kloudlite.Options();
+        java.util.function.Consumer<String> write = doc -> {
+            try { java.nio.file.Files.writeString(dir.resolve("config.json"), doc); } catch (IOException x) { throw new RuntimeException(x); }
+        };
+        write.accept("{\"api\":\"https://x.test/\",\"token\":\"tok\",\"expires_at\":\"2999-01-01T00:00:00Z\",\"username\":\"u\"}");
+        Kloudlite c = new Kloudlite(none, e, "/nowhere");
+        eq("https://x.test", field(c, "baseUrl"));
+        eq("tok", field(c, "token"));
+        env.put("KODE_URL", "https://env.test");
+        env.put("KODE_TOKEN", "envtok");
+        c = new Kloudlite(none, e, "/nowhere");
+        eq("https://env.test", field(c, "baseUrl"));
+        eq("envtok", field(c, "token"));
+        eq("arg", field(new Kloudlite(new Kloudlite.Options().token("arg"), e, "/nowhere"), "token"));
+        env.remove("KODE_URL");
+        env.remove("KODE_TOKEN");
+        write.accept("{\"api\":\"https://dev.kloudlite.io\",\"token\":\"tok\",\"expires_at\":\"2999-01-01T00:00:00Z\"}");
+        eq("https://dev.kodespace.io", field(new Kloudlite(none, e, "/nowhere"), "baseUrl"));
+        write.accept("{\"api\":\"https://x.test\",\"token\":\"tok\",\"expires_at\":\"2001-01-01T00:00:00Z\"}");
+        try { new Kloudlite(none, e, "/nowhere"); throw new AssertionError("expired"); }
+        catch (IllegalStateException x) { eq(true, x.getMessage().contains("expired") && x.getMessage().contains("kode login")); }
+        java.nio.file.Files.delete(dir.resolve("config.json"));
+        try { new Kloudlite(none, e, "/nowhere"); throw new AssertionError("missing"); }
+        catch (IllegalStateException x) { eq(Kloudlite.NO_LOGIN, x.getMessage()); }
+        env.remove("KODE_CONFIG_DIR");
+        env.put("XDG_CONFIG_HOME", dir.toString());
+        java.nio.file.Files.createDirectory(dir.resolve("kode"));
+        java.nio.file.Files.writeString(dir.resolve("kode").resolve("config.json"), "{\"api\":\"https://x.test\",\"token\":\"xdg\"}");
+        eq("xdg", field(new Kloudlite(none, e, "/nowhere"), "token"));
+    }
+
+    static String field(Kloudlite c, String name) throws Exception {
+        java.lang.reflect.Field f = Kloudlite.class.getDeclaredField(name);
+        f.setAccessible(true);
+        return (String) f.get(c);
+    }
+
+    static void boxFilesGoThroughTheFilesDoor() throws Exception {
+        String[] base = {""};
+        try (Fake f = new Fake(s -> s.path().endsWith("/files")
+                ? ok("{\"url\":\"" + base[0] + "/files/vol-1\",\"token\":\"door\"}") : ok("{\"upload\":\"u1\"}"))) {
+            base[0] = f.base;
+            Kloudlite.Boxes b = f.kl.boxes();
+            b.write("docs", "/a.txt", "hi", true);
+            b.mkdir("docs", "/d", true);
+            b.move("docs", "/a", "/b");
+            b.rm("docs", "/d", true);
+            b.ls("docs", "/");
+            b.stat("docs", "/a");
+            List<String> paths = new ArrayList<>(), modes = new ArrayList<>();
+            for (Seen s : f.seen) {
+                if (s.path().startsWith("/files/vol-1")) { paths.add(s.path()); eq("Bearer door", s.auth()); }
+                else modes.add((String) s.body().get("mode"));
+            }
+            eq(List.of("/files/vol-1/content?path=%2Fa.txt&mkdirs=true", "/files/vol-1/mkdir", "/files/vol-1/move",
+                "/files/vol-1/content?path=%2Fd&recursive=true", "/files/vol-1/list?path=%2F", "/files/vol-1/stat?path=%2Fa"), paths);
+            eq(List.of("write", "write", "write", "write", "read", "read"), modes);
+            eq("hi", f.seen.get(1).raw());
+            eq(Map.of("from", "/a", "to", "/b"), f.seen.get(5).body());
+            // over 64 MiB goes up in 16 MiB chunks
+            java.nio.file.Path big = java.nio.file.Files.createTempFile("big", ".bin");
+            try (java.io.RandomAccessFile r = new java.io.RandomAccessFile(big.toFile(), "rw")) { r.setLength(64L * 1024 * 1024 + 1); }
+            f.seen.clear();
+            b.upload("docs", big.toString(), "/big");
+            java.nio.file.Files.delete(big);
+            List<String> ups = new ArrayList<>();
+            for (Seen s : f.seen) if (s.path().contains("/uploads")) ups.add(s.path());
+            eq(List.of("/files/vol-1/uploads?path=%2Fbig&size=67108865",
+                "/files/vol-1/uploads/u1?offset=0", "/files/vol-1/uploads/u1?offset=16777216", "/files/vol-1/uploads/u1?offset=33554432",
+                "/files/vol-1/uploads/u1?offset=50331648", "/files/vol-1/uploads/u1?offset=67108864", "/files/vol-1/uploads/u1/commit"), ups);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         actOpensAControlDoorThenPostsToActPath();
         exportAnswersPathsAndDownloadReadsInChunks();
@@ -216,6 +294,8 @@ public class KloudliteTest {
         askHumanCallsAgainWhileWaiting();
         boxesRoutesAndNoSnapshots();
         boxCapabilitiesHitTheRightRoutes();
-        System.out.println("ok: 8 passed");
+        loginIsTheKodeConfigFile();
+        boxFilesGoThroughTheFilesDoor();
+        System.out.println("ok: 10 passed");
     }
 }

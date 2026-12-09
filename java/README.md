@@ -10,6 +10,8 @@
 
 Requires Java 11 or newer. No dependencies.
 
+The clients use the login of `kode`: run `kode login` once and a client needs no arguments. The origin and the token come from the first source that has each: the argument, then `KODE_URL` and `KODE_TOKEN`, then `api` and `token` in `config.json` in `~/.config/kode` (`KODE_CONFIG_DIR` moves the folder). A missing or expired login stops with an error that says to run `kode login`.
+
 A snapshot push is a storage commit; a tag names one and moves only when asked:
 
 ```java
@@ -41,6 +43,15 @@ Kloudlite.Boxes b = kl.boxes();
 b.enable(new Kloudlite.EnableCapability().box("notes").capability("data"));
 String r = b.dataQuery("notes", "select count(*) from 'sales.csv'", null);
 String hits = b.grep("notes", "TODO", null, 20L);
+```
+
+A box's files are `ls` (one page; pass its `next_cursor` to `ls(box, path, cursor)` for the next), `stat`, `read`, `readText`, `write`, `mkdir`, `move`, `rm`, `download` and `upload`:
+
+```java
+b.write("notes", "docs/a.txt", "hello", true);
+String text = b.readText("notes", "docs/a.txt");
+b.upload("notes", "./report.pdf", "docs/report.pdf"); // streams; over 64 MiB in chunks
+b.download("notes", "docs/report.pdf", "./copy.pdf");
 ```
 
 A refusal is an `ApiException` with the HTTP `status`, the machine-readable `code` and a `hint` (the server's, else the SDK's `ERROR_HINTS`):
