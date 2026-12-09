@@ -100,6 +100,19 @@ step, _ := tb.Download(kloudlite.ToolBoxFile{Box: "acme/cad", Path: "out/plate.s
 src, _ := tb.EmbedURL(kloudlite.EmbedToolBox{Box: "acme/cad"}) // an iframe src; it posts kode:toolbox:* messages
 ```
 
+## Boxes
+
+A box is a folder of files with capabilities turned on one by one: `code`, `browser`, `authenticator`, `data`, `documents`, `media`, `git`, `ask`, `publish`, `endpoint`, `mail`, `sheet`, `board` and `search`, plus the always-on `grep`, `diff`, `pack` and `unpack`. `capabilities` lists them (`on`, `available`, `sensitive`); `enable` and `disable` take any of them, with the capability's own settings. Each operation is one method named `<capability>_<verb>` (`data_query`, `mail_send`, `ask_question`, ...), and the SDK opens the door the call needs. A box cannot answer its own question; that is the console's.
+
+Go methods are `DataQuery`, `MailSend`, `AskQuestion`, ...; required fields are arguments, optional ones go in the `opt` map under their wire names.
+
+```go
+b := kl.Boxes
+b.Enable("notes", "data", kloudlite.BoxCode{})
+r, _ := b.DataQuery("notes", "select count(*) from 'sales.csv'", nil)
+hits, _ := b.Grep("notes", "TODO", map[string]any{"limit": 20})
+```
+
 A refusal is an `*ApiError` with `Code` and `Hint` (the server's, else the one in `kloudlite.ErrorHints`):
 
 ```go

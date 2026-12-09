@@ -119,3 +119,28 @@ test("boxes routes and no snapshots", async () => {
   }
   f.close();
 });
+
+test("box capabilities: api routes, the boxwork door and the files door", async () => {
+  let base = "";
+  const f = await fake((s) =>
+    s.path.startsWith("/v1/boxes/docs/files") ? [200, { url: `${base}/files/vol-1`, token: "door", mode: s.body.mode }] : [200, { ok: true }],
+  );
+  base = f.base;
+  const last = () => f.seen[f.seen.length - 1];
+  await f.kl.boxes.capabilities({ box: "docs" });
+  assert.deepEqual([last().method, last().path], ["GET", "/v1/boxes/docs/capabilities"]);
+  await f.kl.boxes.enable({ box: "docs", capability: "mail", settings: { name: "docs", allow: ["a@b.c"] } });
+  assert.deepEqual([last().method, last().path, last().body], ["PUT", "/v1/boxes/docs/capabilities/mail", { name: "docs", allow: ["a@b.c"] }]);
+  await f.kl.boxes.askQuestion({ box: "docs", kind: "approve", question: "Ship?" });
+  assert.deepEqual([last().method, last().path, last().body], ["POST", "/v1/boxes/docs/ask", { kind: "approve", question: "Ship?" }]);
+  assert.equal("askAnswer" in f.kl.boxes, false);
+  await f.kl.boxes.dataQuery({ box: "docs", sql: "select 1" });
+  const [door, call] = f.seen.slice(-2);
+  assert.deepEqual([door.path, door.body], ["/v1/boxes/docs/files", { mode: "write" }]);
+  assert.deepEqual([call.method, call.path, call.auth, call.body], ["POST", "/boxwork/vol-1/data/query", "Bearer door", { sql: "select 1" }]);
+  await f.kl.boxes.mailSend({ box: "docs", recipients: ["a@b.c"], subject: "hi", text: "yo" });
+  assert.deepEqual([last().path, last().body], ["/boxwork/vol-1/mail/send", { to: ["a@b.c"], subject: "hi", text: "yo" }]);
+  await f.kl.boxes.grep({ box: "docs", pattern: "todo", limit: 5 });
+  assert.deepEqual([f.seen[f.seen.length - 2].body, last().method, last().path], [{ mode: "read" }, "GET", "/files/vol-1/grep?pattern=todo&limit=5"]);
+  f.close();
+});

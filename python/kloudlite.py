@@ -763,17 +763,23 @@ class Boxes:
     def unshare(self, *, box: str, team: str):
         return self._at("DELETE", box, "/shares", body={"team": team})
 
+    def capabilities(self, *, box: str):
+        """All fourteen capabilities as ``[{name, on, available, sensitive}]``."""
+        return self._at("GET", box, "/capabilities")
+
     def enable(self, *, box: str, capability: str = "code", memory_mb: int | None = None,
                cell_timeout_ms: int | None = None, mcp: list | None = None,
-               attach_kode: bool | None = None):
-        """Turn ``capability`` (``"code"``, the only one) on; the settings given replace the kept
-        ones. ``attach_kode`` (server default true) attaches Kode's own tools as ``kode``."""
+               attach_kode: bool | None = None, settings: dict | None = None):
+        """Turn ``capability`` on; the settings given replace the kept ones. ``settings`` is the
+        capability's own body (``mail``: ``{"name", "allow"}``, ``publish``: ``{"path"}``,
+        ``browser``: ``{"locale", "viewport", ...}``); ``code`` also has the keywords:
+        ``attach_kode`` (server default true) attaches Kode's own tools as ``kode``."""
         limits = _drop({"memoryMb": memory_mb, "cellTimeoutMs": cell_timeout_ms})
-        return self._at("PUT", box, f"/capabilities/{_seg(capability)}", body=_drop({
-            "limits": limits or None, "mcp": mcp, "attachKode": attach_kode}) or None)
+        body = _drop({"limits": limits or None, "mcp": mcp, "attachKode": attach_kode})
+        return self._at("PUT", box, f"/capabilities/{_seg(capability)}", body={**body, **(settings or {})} or None)
 
     def disable(self, *, box: str, capability: str = "code"):
-        """Its settings and files stay."""
+        """Turn any ``capability`` off; its settings and files stay."""
         return self._at("DELETE", box, f"/capabilities/{_seg(capability)}")
 
     def run(self, *, box: str, code: str, timeout_ms: int | None = None,
@@ -809,6 +815,267 @@ class Boxes:
 
     def checkpoint(self, *, box: str):
         return self._at("POST", box, "/checkpoint")
+
+    # ── capabilities: ``<cap>_<verb>``; each posts a door (``POST /files``) and calls it ─────
+    # ``mode`` is the door the route needs: read, or write when it changes the box.
+
+    def grep(self, *, box: str, pattern: str, path: str | None = None, limit: int | None = None):
+        """``{matches: [{path, line, text}], truncated}``."""
+        return self._work(box, "read", "GET", "/grep", query={"pattern": pattern, "path": path, "limit": limit}, svc="files")
+
+    def diff(self, *, box: str, path: str, to: str):
+        return self._work(box, "read", "GET", "/diff", query={"path": path, "to": to}, svc="files")
+
+    def pack(self, *, box: str, path: str, to: str):
+        """Archive ``path`` into ``to`` (``.zip``, ``.tar``, ``.tar.gz``, ``.tar.zst``)."""
+        return self._work(box, "write", "POST", "/pack", {"path": path, "to": to}, svc="files")
+
+    def unpack(self, *, box: str, path: str, to: str):
+        return self._work(box, "write", "POST", "/unpack", {"path": path, "to": to}, svc="files")
+
+    def browser_start(self, *, box: str):
+        return self._at("POST", box, "/browser/start")
+
+    def browser_stop(self, *, box: str):
+        return self._at("POST", box, "/browser/stop")
+
+    def browser_action(self, *, box: str, action: str, **args):
+        """One action of the ``browser`` tool, as :meth:`BrowserSandboxes.act`."""
+        return self._at("POST", box, "/browser/actions", body=_drop({"action": action, **args}))
+
+    def authenticator_add(self, *, box: str, uri: str, name: str | None = None):
+        """Keep the TOTP secret of an ``otpauth://totp/`` URI; it never comes back out."""
+        return self._at("POST", box, "/authenticator", body=_drop({"uri": uri, "name": name}))
+
+    def authenticator_list(self, *, box: str):
+        return self._at("GET", box, "/authenticator")
+
+    def authenticator_code(self, *, box: str, name: str):
+        return self._at("POST", box, f"/authenticator/{_seg(name)}/code")
+
+    def authenticator_rm(self, *, box: str, name: str):
+        return self._at("DELETE", box, f"/authenticator/{_seg(name)}")
+
+    def data_query(self, *, box: str, sql: str, to: str | None = None):
+        """SQL over the box's files and tables (a write door); ``to`` writes the rows to a file."""
+        return self._work(box, "write", "POST", "/data/query", _drop({"sql": sql, "to": to}))
+
+    def data_tables(self, *, box: str):
+        return self._work(box, "read", "GET", "/data/tables")
+
+    def data_describe(self, *, box: str, name: str | None = None, path: str | None = None):
+        return self._work(box, "read", "GET", "/data/describe", query={"name": name, "path": path})
+
+    def _doc(self, box: str, verb: str, write: bool, **body):
+        return self._work(box, "write" if write else "read", "POST", f"/documents/{verb}", _drop(body))
+
+    def documents_text(self, *, box: str, doc: str):
+        return self._doc(box, "text", False, doc=doc)
+
+    def documents_info(self, *, box: str, doc: str):
+        return self._doc(box, "info", False, doc=doc)
+
+    def documents_convert(self, *, box: str, doc: str, out: str, sheet: str | None = None):
+        return self._doc(box, "convert", True, doc=doc, out=out, sheet=sheet)
+
+    def documents_render(self, *, box: str, doc: str, out: str, pages: str | None = None, dpi: int | None = None):
+        return self._doc(box, "render", True, doc=doc, out=out, pages=pages, dpi=dpi)
+
+    def documents_ocr(self, *, box: str, doc: str, pages: str | None = None):
+        return self._doc(box, "ocr", False, doc=doc, pages=pages)
+
+    def documents_pdf(self, *, box: str, op: str, out: str, doc: str | None = None,
+                      docs: list | None = None, pages: str | None = None):
+        """``op`` is ``merge`` (``docs``), ``split`` (``doc``) or ``pages`` (keep ``pages`` of ``doc``)."""
+        return self._doc(box, "pdf", True, op=op, out=out, doc=doc, docs=docs, pages=pages)
+
+    def documents_write(self, *, box: str, out: str, blocks: list | None = None, sheets: list | None = None,
+                        template: str | None = None, replace: dict | None = None):
+        return self._doc(box, "write", True, out=out, blocks=blocks, sheets=sheets, template=template, replace=replace)
+
+    def media_probe(self, *, box: str, path: str):
+        return self._work(box, "read", "GET", "/media/probe", query={"path": path})
+
+    def _media(self, op: str, box: str, **body):
+        return self._work(box, "write", "POST", f"/media/{op}", _drop(body))
+
+    def media_convert(self, *, box: str, path: str, to: str, height: int | None = None):
+        return self._media("convert", box, path=path, to=to, height=height)
+
+    def media_trim(self, *, box: str, path: str, to: str, end_s: float, start_s: float | None = None,
+                   height: int | None = None):
+        return self._media("trim", box, path=path, to=to, start_s=start_s, end_s=end_s, height=height)
+
+    def media_thumbnail(self, *, box: str, path: str, to: str, at_s: float | None = None, height: int | None = None):
+        return self._media("thumbnail", box, path=path, to=to, at_s=at_s, height=height)
+
+    def media_frames(self, *, box: str, path: str, to: str, every_s: float | None = None,
+                     max_frames: int | None = None, height: int | None = None):
+        return self._media("frames", box, path=path, to=to, every_s=every_s, max_frames=max_frames, height=height)
+
+    def media_transcribe(self, *, box: str, path: str, to: str | None = None, transcript: str | None = None,
+                         language: str | None = None):
+        return self._media("transcribe", box, path=path, to=to, transcript=transcript, language=language)
+
+    def media_job(self, *, box: str, job_id: str):
+        """A long media call answers ``running`` with its id; poll it here."""
+        return self._work(box, "read", "GET", "/media/job", query={"id": job_id})
+
+    def git_clone(self, *, box: str, url: str, repo: str | None = None, branch: str | None = None,
+                  depth: int | None = None, token: str | None = None, git_user: str | None = None):
+        return self._work(box, "write", "POST", "/git/clone", _drop({
+            "url": url, "repo": repo, "branch": branch, "depth": depth, "token": token, "user": git_user}))
+
+    def git_status(self, *, box: str, repo: str):
+        return self._work(box, "read", "GET", "/git/status", query={"repo": repo})
+
+    def git_log(self, *, box: str, repo: str, rev: str | None = None, count: int | None = None):
+        return self._work(box, "read", "GET", "/git/log", query={"repo": repo, "rev": rev, "limit": count})
+
+    def git_diff(self, *, box: str, repo: str, rev: str | None = None, against: str | None = None,
+                 staged: bool | None = None, file: str | None = None):
+        return self._work(box, "read", "GET", "/git/diff", query={
+            "repo": repo, "from": rev, "to": against, "staged": staged or None, "path": file})
+
+    def git_show(self, *, box: str, repo: str, rev: str | None = None, file: str | None = None):
+        return self._work(box, "read", "GET", "/git/show", query={"repo": repo, "rev": rev, "path": file})
+
+    def git_branch(self, *, box: str, repo: str, op: str | None = None, branch: str | None = None,
+                   rev: str | None = None):
+        """``op`` ``list`` (default, a read door), ``create`` or ``switch`` (a write door)."""
+        return self._work(box, "write" if op not in (None, "list") else "read", "POST", "/git/branch",
+                          _drop({"repo": repo, "op": op, "name": branch, "from": rev}))
+
+    def git_add(self, *, box: str, repo: str, paths: list):
+        return self._work(box, "write", "POST", "/git/add", {"repo": repo, "paths": paths})
+
+    def git_commit(self, *, box: str, repo: str, message: str):
+        return self._work(box, "write", "POST", "/git/commit", {"repo": repo, "message": message})
+
+    def git_pull(self, *, box: str, repo: str, token: str | None = None, git_user: str | None = None):
+        return self._work(box, "write", "POST", "/git/pull", _drop({"repo": repo, "token": token, "user": git_user}))
+
+    def git_push(self, *, box: str, repo: str, branch: str | None = None, token: str | None = None,
+                 git_user: str | None = None):
+        return self._work(box, "write", "POST", "/git/push", _drop({
+            "repo": repo, "branch": branch, "token": token, "user": git_user}))
+
+    def ask_question(self, *, box: str, kind: str, question: str, options: list | None = None):
+        """Ask the person a question; ``kind`` is ``approve``, ``choice``, ``text`` or ``secret``.
+        Answering is the console's alone. 201 with the question's ``id``."""
+        return self._at("POST", box, "/ask", body=_drop({"kind": kind, "question": question, "options": options}))
+
+    def ask_list(self, *, box: str):
+        return self._at("GET", box, "/ask")
+
+    def ask_wait(self, *, box: str, question_id: str, wait: int | None = None):
+        """One long-poll; ``answer`` is null until answered, so call again."""
+        return self._at("GET", box, f"/ask/{_seg(question_id)}", query={"wait": wait})
+
+    def ask_cancel(self, *, box: str, question_id: str):
+        return self._at("DELETE", box, f"/ask/{_seg(question_id)}")
+
+    def mail_address(self, *, box: str):
+        return self._work(box, "read", "GET", "/mail/address", svc="files")
+
+    def mail_list(self, *, box: str, limit: int | None = None):
+        """The inbox, newest first."""
+        return self._work(box, "read", "GET", "/mail/list", query={"limit": limit}, svc="files")
+
+    def mail_read(self, *, box: str, message: str, save_to: str | None = None):
+        """One inbox message by its path; ``save_to`` also saves its attachments there (a write door)."""
+        return self._work(box, "write" if save_to else "read", "POST" if save_to else "GET", "/mail/read",
+                          query={"path": message, "to": save_to}, svc="files")
+
+    def mail_send(self, *, box: str, recipients: list, subject: str, text: str | None = None,
+                  html: str | None = None, attachments: list | None = None, reply_to: str | None = None):
+        return self._work(box, "write", "POST", "/mail/send", _drop({
+            "to": recipients, "subject": subject, "text": text, "html": html,
+            "attachments": attachments, "reply_to": reply_to}))
+
+    def mail_sent(self, *, box: str, limit: int | None = None):
+        return self._work(box, "read", "GET", "/mail/sent", query={"limit": limit})
+
+    def sheet_list(self, *, box: str):
+        return self._work(box, "read", "GET", "/sheet/list")
+
+    def sheet_create(self, *, box: str, workbook: str):
+        return self._work(box, "write", "POST", "/sheet/create", {"workbook": workbook})
+
+    def sheet_read(self, *, box: str, workbook: str, sheet: str | None = None, range: str | None = None):
+        return self._work(box, "read", "GET", "/sheet/read",
+                          query={"workbook": workbook, "sheet": sheet, "range": range})
+
+    def sheet_write(self, *, box: str, workbook: str, cells: dict | list, sheet: str | None = None):
+        return self._work(box, "write", "POST", "/sheet/write", _drop({"workbook": workbook, "sheet": sheet, "cells": cells}))
+
+    def sheet_import(self, *, box: str, workbook: str, xlsx: str):
+        return self._work(box, "write", "POST", "/sheet/import", {"workbook": workbook, "xlsx": xlsx})
+
+    def sheet_export(self, *, box: str, workbook: str, xlsx: str):
+        return self._work(box, "write", "POST", "/sheet/export", {"workbook": workbook, "xlsx": xlsx})
+
+    def sheet_delete(self, *, box: str, workbook: str):
+        return self._work(box, "write", "POST", "/sheet/delete", {"workbook": workbook})
+
+    def board_note(self, *, box: str, note: str):
+        return self._work(box, "write", "POST", "/board/notes", {"note": note})
+
+    def board_notes(self, *, box: str, after: int | None = None):
+        return self._work(box, "read", "GET", "/board/notes", query={"after": after})
+
+    def board_get(self, *, box: str, key: str):
+        return self._work(box, "read", "GET", "/board/kv", query={"key": key})
+
+    def board_set(self, *, box: str, key: str, value, version: int | None = None):
+        """Set a key; with ``version`` only if it is still that version (compare-and-swap)."""
+        return self._work(box, "write", "PUT", "/board/kv", _drop({"key": key, "value": value, "version": version}))
+
+    def board_delete(self, *, box: str, key: str, version: int | None = None):
+        return self._work(box, "write", "DELETE", "/board/kv", query={"key": key, "version": version})
+
+    def board_keys(self, *, box: str, prefix: str | None = None):
+        return self._work(box, "read", "GET", "/board/keys", query={"prefix": prefix})
+
+    def board_lock(self, *, box: str, lock: str, ttl_secs: int | None = None):
+        """A lease lock; the answer's fence token goes to :meth:`board_renew` and :meth:`board_unlock`."""
+        return self._work(box, "write", "POST", "/board/lock", _drop({"lock": lock, "ttl_secs": ttl_secs}))
+
+    def board_renew(self, *, box: str, lock: str, fence: int, ttl_secs: int | None = None):
+        return self._work(box, "write", "POST", "/board/renew", _drop({"lock": lock, "fence": fence, "ttl_secs": ttl_secs}))
+
+    def board_unlock(self, *, box: str, lock: str, fence: int):
+        return self._work(box, "write", "POST", "/board/unlock", {"lock": lock, "fence": fence})
+
+    def board_publish(self, *, box: str, event):
+        return self._work(box, "write", "POST", "/board/events", {"event": event})
+
+    def board_events(self, *, box: str, after: int | None = None, wait_secs: int | None = None):
+        return self._work(box, "read", "GET", "/board/events", query={"after": after, "wait_secs": wait_secs})
+
+    def search_query(self, *, box: str, query: str, path: str | None = None, file_type: str | None = None,
+                    limit: int | None = None):
+        return self._work(box, "read", "POST", "/search/query", body=_drop({
+            "query": query, "path": path, "type": file_type, "limit": limit}))
+
+    def search_index(self, *, box: str):
+        return self._work(box, "read", "POST", "/search/index", {})
+
+    def search_status(self, *, box: str):
+        return self._work(box, "read", "GET", "/search/status")
+
+    def search_reset(self, *, box: str):
+        """Delete the index (a write door)."""
+        return self._work(box, "write", "POST", "/search/reset", {})
+
+    def _work(self, box: str, mode: str, method: str, path: str, body=None, query: dict | None = None,
+              cap: str | None = None, svc: str = "boxwork"):
+        """Call a box's files door: ``POST /files`` for ``mode``, then ``path`` under its url, moved to
+        ``/boxwork/`` for the work service (``svc="files"`` keeps ``kode-files``)."""
+        d = self._at("POST", box, "/files", body={"mode": mode})
+        url = d["url"].replace("/files/", f"/{svc}/", 1) if svc != "files" else d["url"]
+        q = urllib.parse.urlencode({k: "true" if v is True else v for k, v in (query or {}).items() if v is not None})
+        return Ide(url=url, token=d["token"])._http(method, path + (f"?{q}" if q else ""), body)
 
     def _at(self, method: str, box: str, tail: str = "", body=None, query: dict | None = None):
         team, name = _owned(box)

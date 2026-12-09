@@ -31,6 +31,17 @@ data = tb.download(box="acme/cad", path="out/part.step")  # bytes
 url = tb.embed_url(box="acme/cad", ttl_secs=600)  # put it in an <iframe>
 ```
 
+## Boxes
+
+A box is a folder of files with capabilities turned on one by one: `code`, `browser`, `authenticator`, `data`, `documents`, `media`, `git`, `ask`, `publish`, `endpoint`, `mail`, `sheet`, `board` and `search`, plus the always-on `grep`, `diff`, `pack` and `unpack`. `capabilities` lists them (`on`, `available`, `sensitive`); `enable` and `disable` take any of them, with the capability's own settings. Each operation is one method named `<capability>_<verb>` (`data_query`, `mail_send`, `ask_question`, ...), and the SDK opens the door the call needs. A box cannot answer its own question; that is the console's.
+
+```python
+b = kl.boxes
+b.enable(box="notes", capability="data")
+r = b.data_query(box="notes", sql="select count(*) from 'sales.csv'")
+hits = b.grep(box="notes", pattern="TODO", limit=20)
+```
+
 A refusal is an `ApiError` with `status`, `code` and `hint` (the server's, else a built-in one):
 
 ```python

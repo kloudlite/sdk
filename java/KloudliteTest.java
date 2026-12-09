@@ -177,6 +177,36 @@ public class KloudliteTest {
         }
     }
 
+    static void boxCapabilitiesHitTheRightRoutes() throws Exception {
+        String[] base = {""};
+        try (Fake f = new Fake(s -> s.path().startsWith("/v1/boxes/docs/files")
+                ? ok("{\"url\":\"" + base[0] + "/files/vol-1\",\"token\":\"door\"}") : ok("{}"))) {
+            base[0] = f.base;
+            Kloudlite.Boxes b = f.kl.boxes();
+            b.capabilities("docs");
+            eq("/v1/boxes/docs/capabilities", f.seen.get(0).path());
+            b.enable(new Kloudlite.EnableCapability().box("docs").capability("mail").settings("{\"name\":\"docs\"}"));
+            eq("/v1/boxes/docs/capabilities/mail", f.seen.get(1).path());
+            eq(Map.of("name", "docs"), f.seen.get(1).body());
+            b.askQuestion("docs", "approve", "Ship?", null);
+            eq("/v1/boxes/docs/ask", f.seen.get(2).path());
+            eq(Map.of("kind", "approve", "question", "Ship?"), f.seen.get(2).body());
+            b.dataQuery("docs", "select 1", null);
+            eq(Map.of("mode", "write"), f.seen.get(3).body());
+            eq("/boxwork/vol-1/data/query", f.seen.get(4).path());
+            eq("Bearer door", f.seen.get(4).auth());
+            eq(Map.of("sql", "select 1"), f.seen.get(4).body());
+            b.mailSend("docs", List.of("a@b.c"), "hi", "yo", null, null, null);
+            eq("/boxwork/vol-1/mail/send", f.seen.get(6).path());
+            eq(Map.of("to", List.of("a@b.c"), "subject", "hi", "text", "yo"), f.seen.get(6).body());
+            b.grep("docs", "todo", null, 5L);
+            eq(Map.of("mode", "read"), f.seen.get(7).body());
+            eq("/files/vol-1/grep?pattern=todo&limit=5", f.seen.get(8).path());
+            for (java.lang.reflect.Method m : Kloudlite.Boxes.class.getDeclaredMethods())
+                if (m.getName().startsWith("askAnswer")) throw new AssertionError("a box must not answer an ask");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         actOpensAControlDoorThenPostsToActPath();
         exportAnswersPathsAndDownloadReadsInChunks();
@@ -185,6 +215,7 @@ public class KloudliteTest {
         browserTargetsFlattenAndAServerHintWins();
         askHumanCallsAgainWhileWaiting();
         boxesRoutesAndNoSnapshots();
-        System.out.println("ok: 7 passed");
+        boxCapabilitiesHitTheRightRoutes();
+        System.out.println("ok: 8 passed");
     }
 }

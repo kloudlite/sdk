@@ -1119,20 +1119,26 @@ export class Boxes {
     return this.at("DELETE", box, "/shares", { team });
   }
 
-  /** Turn `capability` (`"code"`, the only one, by default) on; the settings given replace the kept ones. `attachKode` (server default true) attaches Kode's own tools as `kode`. */
-  enable({ box, capability = "code", memoryMb, cellTimeoutMs, mcp, attachKode }: BoxRef & {
+  /** All fourteen capabilities as `{name, on, available, sensitive}`. */
+  capabilities({ box }: BoxRef) {
+    return this.at<{ name: string; on: boolean; available: boolean; sensitive: boolean }[]>("GET", box, "/capabilities");
+  }
+
+  /** Turn `capability` on; the settings given replace the kept ones. `settings` is the capability's own body (`mail`: `{name, allow}`, `publish`: `{path}`, `browser`: `{locale, viewport, ...}`); `code` also has the fields below, and `attachKode` (server default true) attaches Kode's own tools as `kode`. */
+  enable({ box, capability = "code", memoryMb, cellTimeoutMs, mcp, attachKode, settings }: BoxRef & {
     capability?: string;
     memoryMb?: number;
     cellTimeoutMs?: number;
     mcp?: McpAttachment[];
     attachKode?: boolean;
+    settings?: Record<string, unknown>;
   }) {
     const limits = memoryMb === undefined && cellTimeoutMs === undefined ? undefined : { memoryMb, cellTimeoutMs };
-    const body = limits === undefined && mcp === undefined && attachKode === undefined ? undefined : { limits, mcp, attachKode };
+    const body = limits === undefined && mcp === undefined && attachKode === undefined && settings === undefined ? undefined : { limits, mcp, attachKode, ...settings };
     return this.at("PUT", box, `/capabilities/${seg(capability)}`, body);
   }
 
-  /** Its settings and files stay. */
+  /** Turn any `capability` off; its settings and files stay. */
   disable({ box, capability = "code" }: BoxRef & { capability?: string }) {
     return this.at("DELETE", box, `/capabilities/${seg(capability)}`);
   }
@@ -1176,6 +1182,320 @@ export class Boxes {
 
   checkpoint({ box }: BoxRef) {
     return this.at("POST", box, "/checkpoint");
+  }
+
+  // Capabilities, `<cap>_<verb>`: each posts a door (`POST /files`) for the mode its route needs (write when it changes the box) and calls it.
+
+  /** `{matches: [{path, line, text}], truncated}`. */
+  grep({ box, pattern, path, limit }: BoxRef & { pattern: string; path?: string; limit?: number }) {
+    return this.work("read", box, "GET", "/grep", undefined, { pattern, path, limit }, "files");
+  }
+
+  diff({ box, path, to }: BoxRef & { path: string; to: string }) {
+    return this.work("read", box, "GET", "/diff", undefined, { path, to }, "files");
+  }
+
+  /** Archive `path` into `to` (`.zip`, `.tar`, `.tar.gz`, `.tar.zst`). */
+  pack({ box, path, to }: BoxRef & { path: string; to: string }) {
+    return this.work("write", box, "POST", "/pack", { path, to }, {}, "files");
+  }
+
+  unpack({ box, path, to }: BoxRef & { path: string; to: string }) {
+    return this.work("write", box, "POST", "/unpack", { path, to }, {}, "files");
+  }
+
+  browserStart({ box }: BoxRef) {
+    return this.at("POST", box, "/browser/start");
+  }
+
+  browserStop({ box }: BoxRef) {
+    return this.at("POST", box, "/browser/stop");
+  }
+
+  /** One action of the `browser` tool, as `BrowserSandboxes.act`: `browserAction({ box, action: "navigate", url })`. */
+  browserAction({ box, action, ...args }: BoxRef & { action: string; [arg: string]: unknown }) {
+    return this.at("POST", box, "/browser/actions", { action, ...args });
+  }
+
+  /** Keep the TOTP secret of an `otpauth://totp/` URI; it never comes back out. */
+  authenticatorAdd({ box, uri, name }: BoxRef & { uri: string; name?: string }) {
+    return this.at("POST", box, "/authenticator", { uri, name });
+  }
+
+  authenticatorList({ box }: BoxRef) {
+    return this.at("GET", box, "/authenticator");
+  }
+
+  authenticatorCode({ box, name }: BoxRef & { name: string }) {
+    return this.at("POST", box, `/authenticator/${seg(name)}/code`);
+  }
+
+  authenticatorRm({ box, name }: BoxRef & { name: string }) {
+    return this.at("DELETE", box, `/authenticator/${seg(name)}`);
+  }
+
+  /** SQL over the box's files and tables (a write door); `to` writes the rows to a file. */
+  dataQuery({ box, sql, to }: BoxRef & { sql: string; to?: string }) {
+    return this.work("write", box, "POST", "/data/query", { sql, to });
+  }
+
+  dataTables({ box }: BoxRef) {
+    return this.work("read", box, "GET", "/data/tables");
+  }
+
+  dataDescribe({ box, name, path }: BoxRef & { name?: string; path?: string }) {
+    return this.work("read", box, "GET", "/data/describe", undefined, { name, path });
+  }
+
+  documentsText({ box, doc }: BoxRef & { doc: string }) {
+    return this.work("read", box, "POST", "/documents/text", { doc });
+  }
+
+  documentsInfo({ box, doc }: BoxRef & { doc: string }) {
+    return this.work("read", box, "POST", "/documents/info", { doc });
+  }
+
+  documentsConvert({ box, doc, out, sheet }: BoxRef & { doc: string; out: string; sheet?: string }) {
+    return this.work("write", box, "POST", "/documents/convert", { doc, out, sheet });
+  }
+
+  documentsRender({ box, doc, out, pages, dpi }: BoxRef & { doc: string; out: string; pages?: string; dpi?: number }) {
+    return this.work("write", box, "POST", "/documents/render", { doc, out, pages, dpi });
+  }
+
+  documentsOcr({ box, doc, pages }: BoxRef & { doc: string; pages?: string }) {
+    return this.work("read", box, "POST", "/documents/ocr", { doc, pages });
+  }
+
+  /** `op` is `merge` (`docs`), `split` (`doc`) or `pages` (keep `pages` of `doc`). */
+  documentsPdf({ box, op, out, doc, docs, pages }: BoxRef & { op: string; out: string; doc?: string; docs?: string[]; pages?: string }) {
+    return this.work("write", box, "POST", "/documents/pdf", { op, out, doc, docs, pages });
+  }
+
+  documentsWrite({ box, out, blocks, sheets, template, replace }: BoxRef & {
+    out: string;
+    blocks?: unknown[];
+    sheets?: unknown[];
+    template?: string;
+    replace?: Record<string, string>;
+  }) {
+    return this.work("write", box, "POST", "/documents/write", { out, blocks, sheets, template, replace });
+  }
+
+  mediaProbe({ box, path }: BoxRef & { path: string }) {
+    return this.work("read", box, "GET", "/media/probe", undefined, { path });
+  }
+
+  mediaConvert({ box, path, to, height }: BoxRef & { path: string; to: string; height?: number }) {
+    return this.work("write", box, "POST", "/media/convert", { path, to, height });
+  }
+
+  mediaTrim({ box, path, to, endS, startS, height }: BoxRef & { path: string; to: string; endS: number; startS?: number; height?: number }) {
+    return this.work("write", box, "POST", "/media/trim", { path, to, start_s: startS, end_s: endS, height });
+  }
+
+  mediaThumbnail({ box, path, to, atS, height }: BoxRef & { path: string; to: string; atS?: number; height?: number }) {
+    return this.work("write", box, "POST", "/media/thumbnail", { path, to, at_s: atS, height });
+  }
+
+  mediaFrames({ box, path, to, everyS, maxFrames, height }: BoxRef & { path: string; to: string; everyS?: number; maxFrames?: number; height?: number }) {
+    return this.work("write", box, "POST", "/media/frames", { path, to, every_s: everyS, max_frames: maxFrames, height });
+  }
+
+  mediaTranscribe({ box, path, to, transcript, language }: BoxRef & { path: string; to?: string; transcript?: string; language?: string }) {
+    return this.work("write", box, "POST", "/media/transcribe", { path, to, transcript, language });
+  }
+
+  /** A long media call answers `running` with its id; poll it here. */
+  mediaJob({ box, jobId }: BoxRef & { jobId: string }) {
+    return this.work("read", box, "GET", "/media/job", undefined, { id: jobId });
+  }
+
+  gitClone({ box, url, repo, branch, depth, token, gitUser }: BoxRef & { url: string; repo?: string; branch?: string; depth?: number; token?: string; gitUser?: string }) {
+    return this.work("write", box, "POST", "/git/clone", { url, repo, branch, depth, token, user: gitUser });
+  }
+
+  gitStatus({ box, repo }: BoxRef & { repo: string }) {
+    return this.work("read", box, "GET", "/git/status", undefined, { repo });
+  }
+
+  gitLog({ box, repo, rev, count }: BoxRef & { repo: string; rev?: string; count?: number }) {
+    return this.work("read", box, "GET", "/git/log", undefined, { repo, rev, limit: count });
+  }
+
+  gitDiff({ box, repo, rev, against, staged, file }: BoxRef & { repo: string; rev?: string; against?: string; staged?: boolean; file?: string }) {
+    return this.work("read", box, "GET", "/git/diff", undefined, { repo, from: rev, to: against, staged: staged || undefined, path: file });
+  }
+
+  gitShow({ box, repo, rev, file }: BoxRef & { repo: string; rev?: string; file?: string }) {
+    return this.work("read", box, "GET", "/git/show", undefined, { repo, rev, path: file });
+  }
+
+  /** `op` `list` (default, a read door), `create` or `switch` (a write door). */
+  gitBranch({ box, repo, op, branch, rev }: BoxRef & { repo: string; op?: string; branch?: string; rev?: string }) {
+    return this.work(op === undefined || op === "list" ? "read" : "write", box, "POST", "/git/branch", { repo, op, name: branch, from: rev });
+  }
+
+  gitAdd({ box, repo, paths }: BoxRef & { repo: string; paths: string[] }) {
+    return this.work("write", box, "POST", "/git/add", { repo, paths });
+  }
+
+  gitCommit({ box, repo, message }: BoxRef & { repo: string; message: string }) {
+    return this.work("write", box, "POST", "/git/commit", { repo, message });
+  }
+
+  gitPull({ box, repo, token, gitUser }: BoxRef & { repo: string; token?: string; gitUser?: string }) {
+    return this.work("write", box, "POST", "/git/pull", { repo, token, user: gitUser });
+  }
+
+  gitPush({ box, repo, branch, token, gitUser }: BoxRef & { repo: string; branch?: string; token?: string; gitUser?: string }) {
+    return this.work("write", box, "POST", "/git/push", { repo, branch, token, user: gitUser });
+  }
+
+  /** Ask the person a question; `kind` is `approve`, `choice`, `text` or `secret`. Answering is the console's alone. 201 with the question's `id`. */
+  askQuestion({ box, kind, question, options }: BoxRef & { kind: string; question: string; options?: string[] }) {
+    return this.at("POST", box, "/ask", { kind, question, options });
+  }
+
+  askList({ box }: BoxRef) {
+    return this.at("GET", box, "/ask");
+  }
+
+  /** One long-poll; `answer` is null until answered, so call again. */
+  askWait({ box, questionId, wait }: BoxRef & { questionId: string; wait?: number }) {
+    return this.at("GET", box, `/ask/${seg(questionId)}`, undefined, { wait });
+  }
+
+  askCancel({ box, questionId }: BoxRef & { questionId: string }) {
+    return this.at("DELETE", box, `/ask/${seg(questionId)}`);
+  }
+
+  mailAddress({ box }: BoxRef) {
+    return this.work("read", box, "GET", "/mail/address", undefined, {}, "files");
+  }
+
+  /** The inbox, newest first. */
+  mailList({ box, limit }: BoxRef & { limit?: number }) {
+    return this.work("read", box, "GET", "/mail/list", undefined, { limit }, "files");
+  }
+
+  /** One inbox message by its path; `saveTo` also saves its attachments there (a write door). */
+  mailRead({ box, message, saveTo }: BoxRef & { message: string; saveTo?: string }) {
+    return this.work(saveTo ? "write" : "read", box, saveTo ? "POST" : "GET", "/mail/read", undefined, { path: message, to: saveTo }, "files");
+  }
+
+  mailSend({ box, recipients, subject, text, html, attachments, replyTo }: BoxRef & {
+    recipients: string[];
+    subject: string;
+    text?: string;
+    html?: string;
+    attachments?: string[];
+    replyTo?: string;
+  }) {
+    return this.work("write", box, "POST", "/mail/send", { to: recipients, subject, text, html, attachments, reply_to: replyTo });
+  }
+
+  mailSent({ box, limit }: BoxRef & { limit?: number }) {
+    return this.work("read", box, "GET", "/mail/sent", undefined, { limit });
+  }
+
+  sheetList({ box }: BoxRef) {
+    return this.work("read", box, "GET", "/sheet/list");
+  }
+
+  sheetCreate({ box, workbook }: BoxRef & { workbook: string }) {
+    return this.work("write", box, "POST", "/sheet/create", { workbook });
+  }
+
+  sheetRead({ box, workbook, sheet, range }: BoxRef & { workbook: string; sheet?: string; range?: string }) {
+    return this.work("read", box, "GET", "/sheet/read", undefined, { workbook, sheet, range });
+  }
+
+  sheetWrite({ box, workbook, cells, sheet }: BoxRef & { workbook: string; cells: unknown; sheet?: string }) {
+    return this.work("write", box, "POST", "/sheet/write", { workbook, sheet, cells });
+  }
+
+  sheetImport({ box, workbook, xlsx }: BoxRef & { workbook: string; xlsx: string }) {
+    return this.work("write", box, "POST", "/sheet/import", { workbook, xlsx });
+  }
+
+  sheetExport({ box, workbook, xlsx }: BoxRef & { workbook: string; xlsx: string }) {
+    return this.work("write", box, "POST", "/sheet/export", { workbook, xlsx });
+  }
+
+  sheetDelete({ box, workbook }: BoxRef & { workbook: string }) {
+    return this.work("write", box, "POST", "/sheet/delete", { workbook });
+  }
+
+  boardNote({ box, note }: BoxRef & { note: string }) {
+    return this.work("write", box, "POST", "/board/notes", { note });
+  }
+
+  boardNotes({ box, after }: BoxRef & { after?: number }) {
+    return this.work("read", box, "GET", "/board/notes", undefined, { after });
+  }
+
+  boardGet({ box, key }: BoxRef & { key: string }) {
+    return this.work("read", box, "GET", "/board/kv", undefined, { key });
+  }
+
+  /** Set a key; with `version` only if it is still that version (compare-and-swap). */
+  boardSet({ box, key, value, version }: BoxRef & { key: string; value: unknown; version?: number }) {
+    return this.work("write", box, "PUT", "/board/kv", { key, value, version });
+  }
+
+  boardDelete({ box, key, version }: BoxRef & { key: string; version?: number }) {
+    return this.work("write", box, "DELETE", "/board/kv", undefined, { key, version });
+  }
+
+  boardKeys({ box, prefix }: BoxRef & { prefix?: string }) {
+    return this.work("read", box, "GET", "/board/keys", undefined, { prefix });
+  }
+
+  /** A lease lock; the answer's fence token goes to `boardRenew` and `boardUnlock`. */
+  boardLock({ box, lock, ttlSecs }: BoxRef & { lock: string; ttlSecs?: number }) {
+    return this.work("write", box, "POST", "/board/lock", { lock, ttl_secs: ttlSecs });
+  }
+
+  boardRenew({ box, lock, fence, ttlSecs }: BoxRef & { lock: string; fence: number; ttlSecs?: number }) {
+    return this.work("write", box, "POST", "/board/renew", { lock, fence, ttl_secs: ttlSecs });
+  }
+
+  boardUnlock({ box, lock, fence }: BoxRef & { lock: string; fence: number }) {
+    return this.work("write", box, "POST", "/board/unlock", { lock, fence });
+  }
+
+  boardPublish({ box, event }: BoxRef & { event: unknown }) {
+    return this.work("write", box, "POST", "/board/events", { event });
+  }
+
+  boardEvents({ box, after, waitSecs }: BoxRef & { after?: number; waitSecs?: number }) {
+    return this.work("read", box, "GET", "/board/events", undefined, { after, wait_secs: waitSecs });
+  }
+
+  searchQuery({ box, query, path, fileType, limit }: BoxRef & { query: string; path?: string; fileType?: string; limit?: number }) {
+    return this.work("read", box, "POST", "/search/query", { query, path, type: fileType, limit });
+  }
+
+  searchIndex({ box }: BoxRef) {
+    return this.work("read", box, "POST", "/search/index", {});
+  }
+
+  searchStatus({ box }: BoxRef) {
+    return this.work("read", box, "GET", "/search/status");
+  }
+
+  /** Delete the index (a write door). */
+  searchReset({ box }: BoxRef) {
+    return this.work("write", box, "POST", "/search/reset", {});
+  }
+
+  /** Call a box's files door: `POST /files` for `mode`, then `path` under its url, moved to `/boxwork/` for the work service (`"files"` keeps `kode-files`). */
+  private async work<T = unknown>(mode: "read" | "write", box: string, method: string, path: string, body?: ToolArgs, query: Query = {}, svc: "boxwork" | "files" = "boxwork"): Promise<T> {
+    const door = await this.at<{ url: string; token: string }>("POST", box, "/files", { mode });
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(query)) if (v !== undefined) q.set(k, String(v));
+    return new Ide({ url: svc === "files" ? door.url : door.url.replace("/files/", "/boxwork/"), token: door.token }).http<T>(method, path + (q.toString() ? `?${q}` : ""), body);
   }
 
   private at<T = unknown>(method: string, box: string, tail = "", body?: unknown, query: Query = {}) {

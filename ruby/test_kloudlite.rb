@@ -146,4 +146,27 @@ class KloudliteTest < Minitest::Test
     assert_equal 3, f.seen.length
     assert_equal({ "action" => "ask_human", "reason" => "captcha", "wait_secs" => 300 }, f.seen[0][:body])
   end
+
+  def test_box_capabilities
+    f = fake do |s|
+      s[:path].start_with?("/v1/boxes/docs/files") ? [200, { url: "#{f.base}/files/vol-1", token: "door", mode: s[:body]["mode"] }] : [200, { ok: true }]
+    end
+    b = @kl.boxes
+    b.capabilities(box: "docs")
+    assert_equal ["GET", "/v1/boxes/docs/capabilities"], f.seen.last.values_at(:method, :path)
+    b.enable(box: "docs", capability: "mail", settings: { name: "docs", allow: ["a@b.c"] })
+    assert_equal ["PUT", "/v1/boxes/docs/capabilities/mail", { "name" => "docs", "allow" => ["a@b.c"] }], f.seen.last.values_at(:method, :path, :body)
+    b.ask_question(box: "docs", kind: "approve", question: "Ship?")
+    assert_equal ["POST", "/v1/boxes/docs/ask", { "kind" => "approve", "question" => "Ship?" }], f.seen.last.values_at(:method, :path, :body)
+    refute b.respond_to?(:ask_answer)
+    b.data_query(box: "docs", sql: "select 1")
+    door, call = f.seen.last(2)
+    assert_equal({ "mode" => "write" }, door[:body])
+    assert_equal ["POST", "/boxwork/vol-1/data/query", "Bearer door", { "sql" => "select 1" }], call.values_at(:method, :path, :auth, :body)
+    b.mail_send(box: "docs", recipients: ["a@b.c"], subject: "hi", text: "yo")
+    assert_equal ["/boxwork/vol-1/mail/send", { "to" => ["a@b.c"], "subject" => "hi", "text" => "yo" }], f.seen.last.values_at(:path, :body)
+    b.grep(box: "docs", pattern: "todo", limit: 5)
+    assert_equal({ "mode" => "read" }, f.seen[-2][:body])
+    assert_equal ["GET", "/files/vol-1/grep?pattern=todo&limit=5"], f.seen.last.values_at(:method, :path)
+  end
 end

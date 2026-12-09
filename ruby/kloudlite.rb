@@ -715,15 +715,21 @@ module Kloudlite
       at("DELETE", box, "/shares", body: { team: team })
     end
 
-    # Turn +capability+ ("code", the only one) on; the settings given replace the kept ones.
-    # +attach_kode+ (server default true) attaches Kode's own tools as "kode".
-    def enable(box:, capability: "code", memory_mb: nil, cell_timeout_ms: nil, mcp: nil, attach_kode: nil)
+    # All fourteen capabilities as [{"name", "on", "available", "sensitive"}].
+    def capabilities(box:)
+      at("GET", box, "/capabilities")
+    end
+
+    # Turn +capability+ on; the settings given replace the kept ones. +settings+ is the capability's
+    # own body (mail: {name:, allow:}, publish: {path:}, browser: {locale:, viewport:, ...}); code also
+    # has the keywords: +attach_kode+ (server default true) attaches Kode's own tools as "kode".
+    def enable(box:, capability: "code", memory_mb: nil, cell_timeout_ms: nil, mcp: nil, attach_kode: nil, settings: nil)
       limits = { memoryMb: memory_mb, cellTimeoutMs: cell_timeout_ms }.compact
-      body = { limits: limits.empty? ? nil : limits, mcp: mcp, attachKode: attach_kode }.compact
+      body = { limits: limits.empty? ? nil : limits, mcp: mcp, attachKode: attach_kode }.compact.merge(settings || {})
       at("PUT", box, "/capabilities/#{seg(capability)}", body: body.empty? ? nil : body)
     end
 
-    # Its settings and files stay.
+    # Turn any +capability+ off; its settings and files stay.
     def disable(box:, capability: "code")
       at("DELETE", box, "/capabilities/#{seg(capability)}")
     end
@@ -771,7 +777,311 @@ module Kloudlite
       at("POST", box, "/checkpoint")
     end
 
+    # Capabilities, <cap>_<verb>: each posts a door (POST /files) for the mode its route needs (write
+    # when it changes the box) and calls it. The answer is the parsed JSON.
+
+    # {"matches" => [{"path", "line", "text"}], "truncated"}.
+    def grep(box:, pattern:, path: nil, limit: nil)
+      work("read", box, "GET", "/grep", query: { pattern: pattern, path: path, limit: limit }, svc: "files")
+    end
+
+    def diff(box:, path:, to:)
+      work("read", box, "GET", "/diff", query: { path: path, to: to }, svc: "files")
+    end
+
+    # Archive +path+ into +to+ (.zip, .tar, .tar.gz, .tar.zst).
+    def pack(box:, path:, to:)
+      work("write", box, "POST", "/pack", { path: path, to: to }, svc: "files")
+    end
+
+    def unpack(box:, path:, to:)
+      work("write", box, "POST", "/unpack", { path: path, to: to }, svc: "files")
+    end
+
+    def browser_start(box:)
+      at("POST", box, "/browser/start")
+    end
+
+    def browser_stop(box:)
+      at("POST", box, "/browser/stop")
+    end
+
+    # One action of the browser tool, as BrowserSandboxes#act: browser_action(box: b, action: "navigate", url: u).
+    def browser_action(box:, action:, **args)
+      at("POST", box, "/browser/actions", body: { action: action, **args }.compact)
+    end
+
+    # Keep the TOTP secret of an otpauth://totp/ URI; it never comes back out.
+    def authenticator_add(box:, uri:, name: nil)
+      at("POST", box, "/authenticator", body: { uri: uri, name: name }.compact)
+    end
+
+    def authenticator_list(box:)
+      at("GET", box, "/authenticator")
+    end
+
+    def authenticator_code(box:, name:)
+      at("POST", box, "/authenticator/#{seg(name)}/code")
+    end
+
+    def authenticator_rm(box:, name:)
+      at("DELETE", box, "/authenticator/#{seg(name)}")
+    end
+
+    # SQL over the box's files and tables (a write door); +to+ writes the rows to a file.
+    def data_query(box:, sql:, to: nil)
+      work("write", box, "POST", "/data/query", { sql: sql, to: to })
+    end
+
+    def data_tables(box:)
+      work("read", box, "GET", "/data/tables")
+    end
+
+    def data_describe(box:, name: nil, path: nil)
+      work("read", box, "GET", "/data/describe", query: { name: name, path: path })
+    end
+
+    def documents_text(box:, doc:)
+      work("read", box, "POST", "/documents/text", { doc: doc })
+    end
+
+    def documents_info(box:, doc:)
+      work("read", box, "POST", "/documents/info", { doc: doc })
+    end
+
+    def documents_convert(box:, doc:, out:, sheet: nil)
+      work("write", box, "POST", "/documents/convert", { doc: doc, out: out, sheet: sheet })
+    end
+
+    def documents_render(box:, doc:, out:, pages: nil, dpi: nil)
+      work("write", box, "POST", "/documents/render", { doc: doc, out: out, pages: pages, dpi: dpi })
+    end
+
+    def documents_ocr(box:, doc:, pages: nil)
+      work("read", box, "POST", "/documents/ocr", { doc: doc, pages: pages })
+    end
+
+    # +op+ is "merge" (+docs+), "split" (+doc+) or "pages" (keep +pages+ of +doc+).
+    def documents_pdf(box:, op:, out:, doc: nil, docs: nil, pages: nil)
+      work("write", box, "POST", "/documents/pdf", { op: op, out: out, doc: doc, docs: docs, pages: pages })
+    end
+
+    def documents_write(box:, out:, blocks: nil, sheets: nil, template: nil, replace: nil)
+      work("write", box, "POST", "/documents/write", { out: out, blocks: blocks, sheets: sheets, template: template, replace: replace })
+    end
+
+    def media_probe(box:, path:)
+      work("read", box, "GET", "/media/probe", query: { path: path })
+    end
+
+    def media_convert(box:, path:, to:, height: nil)
+      work("write", box, "POST", "/media/convert", { path: path, to: to, height: height })
+    end
+
+    def media_trim(box:, path:, to:, end_s:, start_s: nil, height: nil)
+      work("write", box, "POST", "/media/trim", { path: path, to: to, start_s: start_s, end_s: end_s, height: height })
+    end
+
+    def media_thumbnail(box:, path:, to:, at_s: nil, height: nil)
+      work("write", box, "POST", "/media/thumbnail", { path: path, to: to, at_s: at_s, height: height })
+    end
+
+    def media_frames(box:, path:, to:, every_s: nil, max_frames: nil, height: nil)
+      work("write", box, "POST", "/media/frames", { path: path, to: to, every_s: every_s, max_frames: max_frames, height: height })
+    end
+
+    def media_transcribe(box:, path:, to: nil, transcript: nil, language: nil)
+      work("write", box, "POST", "/media/transcribe", { path: path, to: to, transcript: transcript, language: language })
+    end
+
+    # A long media call answers "running" with its id; poll it here.
+    def media_job(box:, job_id:)
+      work("read", box, "GET", "/media/job", query: { id: job_id })
+    end
+
+    def git_clone(box:, url:, repo: nil, branch: nil, depth: nil, token: nil, git_user: nil)
+      work("write", box, "POST", "/git/clone", { url: url, repo: repo, branch: branch, depth: depth, token: token, user: git_user })
+    end
+
+    def git_status(box:, repo:)
+      work("read", box, "GET", "/git/status", query: { repo: repo })
+    end
+
+    def git_log(box:, repo:, rev: nil, count: nil)
+      work("read", box, "GET", "/git/log", query: { repo: repo, rev: rev, limit: count })
+    end
+
+    def git_diff(box:, repo:, rev: nil, against: nil, staged: nil, file: nil)
+      work("read", box, "GET", "/git/diff", query: { repo: repo, from: rev, to: against, staged: staged || nil, path: file })
+    end
+
+    def git_show(box:, repo:, rev: nil, file: nil)
+      work("read", box, "GET", "/git/show", query: { repo: repo, rev: rev, path: file })
+    end
+
+    # +op+ "list" (default, a read door), "create" or "switch" (a write door).
+    def git_branch(box:, repo:, op: nil, branch: nil, rev: nil)
+      work(op.nil? || op == "list" ? "read" : "write", box, "POST", "/git/branch", { repo: repo, op: op, name: branch, from: rev })
+    end
+
+    def git_add(box:, repo:, paths:)
+      work("write", box, "POST", "/git/add", { repo: repo, paths: paths })
+    end
+
+    def git_commit(box:, repo:, message:)
+      work("write", box, "POST", "/git/commit", { repo: repo, message: message })
+    end
+
+    def git_pull(box:, repo:, token: nil, git_user: nil)
+      work("write", box, "POST", "/git/pull", { repo: repo, token: token, user: git_user })
+    end
+
+    def git_push(box:, repo:, branch: nil, token: nil, git_user: nil)
+      work("write", box, "POST", "/git/push", { repo: repo, branch: branch, token: token, user: git_user })
+    end
+
+    # Ask the person a question; +kind+ is approve, choice, text or secret. Answering is the console's
+    # alone. 201 with the question's "id".
+    def ask_question(box:, kind:, question:, options: nil)
+      at("POST", box, "/ask", body: { kind: kind, question: question, options: options }.compact)
+    end
+
+    def ask_list(box:)
+      at("GET", box, "/ask")
+    end
+
+    # One long-poll; "answer" is nil until answered, so call again.
+    def ask_wait(box:, question_id:, wait: nil)
+      at("GET", box, "/ask/#{seg(question_id)}", query: { wait: wait })
+    end
+
+    def ask_cancel(box:, question_id:)
+      at("DELETE", box, "/ask/#{seg(question_id)}")
+    end
+
+    def mail_address(box:)
+      work("read", box, "GET", "/mail/address", svc: "files")
+    end
+
+    # The inbox, newest first.
+    def mail_list(box:, limit: nil)
+      work("read", box, "GET", "/mail/list", query: { limit: limit }, svc: "files")
+    end
+
+    # One inbox message by its path; +save_to+ also saves its attachments there (a write door).
+    def mail_read(box:, message:, save_to: nil)
+      work(save_to ? "write" : "read", box, save_to ? "POST" : "GET", "/mail/read", query: { path: message, to: save_to }, svc: "files")
+    end
+
+    def mail_send(box:, recipients:, subject:, text: nil, html: nil, attachments: nil, reply_to: nil)
+      work("write", box, "POST", "/mail/send", { to: recipients, subject: subject, text: text, html: html, attachments: attachments, reply_to: reply_to })
+    end
+
+    def mail_sent(box:, limit: nil)
+      work("read", box, "GET", "/mail/sent", query: { limit: limit })
+    end
+
+    def sheet_list(box:)
+      work("read", box, "GET", "/sheet/list")
+    end
+
+    def sheet_create(box:, workbook:)
+      work("write", box, "POST", "/sheet/create", { workbook: workbook })
+    end
+
+    def sheet_read(box:, workbook:, sheet: nil, range: nil)
+      work("read", box, "GET", "/sheet/read", query: { workbook: workbook, sheet: sheet, range: range })
+    end
+
+    def sheet_write(box:, workbook:, cells:, sheet: nil)
+      work("write", box, "POST", "/sheet/write", { workbook: workbook, sheet: sheet, cells: cells })
+    end
+
+    def sheet_import(box:, workbook:, xlsx:)
+      work("write", box, "POST", "/sheet/import", { workbook: workbook, xlsx: xlsx })
+    end
+
+    def sheet_export(box:, workbook:, xlsx:)
+      work("write", box, "POST", "/sheet/export", { workbook: workbook, xlsx: xlsx })
+    end
+
+    def sheet_delete(box:, workbook:)
+      work("write", box, "POST", "/sheet/delete", { workbook: workbook })
+    end
+
+    def board_note(box:, note:)
+      work("write", box, "POST", "/board/notes", { note: note })
+    end
+
+    def board_notes(box:, after: nil)
+      work("read", box, "GET", "/board/notes", query: { after: after })
+    end
+
+    def board_get(box:, key:)
+      work("read", box, "GET", "/board/kv", query: { key: key })
+    end
+
+    # Set a key; with +version+ only if it is still that version (compare-and-swap).
+    def board_set(box:, key:, value:, version: nil)
+      work("write", box, "PUT", "/board/kv", { key: key, value: value, version: version })
+    end
+
+    def board_delete(box:, key:, version: nil)
+      work("write", box, "DELETE", "/board/kv", query: { key: key, version: version })
+    end
+
+    def board_keys(box:, prefix: nil)
+      work("read", box, "GET", "/board/keys", query: { prefix: prefix })
+    end
+
+    # A lease lock; the answer's fence token goes to board_renew and board_unlock.
+    def board_lock(box:, lock:, ttl_secs: nil)
+      work("write", box, "POST", "/board/lock", { lock: lock, ttl_secs: ttl_secs })
+    end
+
+    def board_renew(box:, lock:, fence:, ttl_secs: nil)
+      work("write", box, "POST", "/board/renew", { lock: lock, fence: fence, ttl_secs: ttl_secs })
+    end
+
+    def board_unlock(box:, lock:, fence:)
+      work("write", box, "POST", "/board/unlock", { lock: lock, fence: fence })
+    end
+
+    def board_publish(box:, event:)
+      work("write", box, "POST", "/board/events", { event: event })
+    end
+
+    def board_events(box:, after: nil, wait_secs: nil)
+      work("read", box, "GET", "/board/events", query: { after: after, wait_secs: wait_secs })
+    end
+
+    def search_query(box:, query:, path: nil, file_type: nil, limit: nil)
+      work("read", box, "POST", "/search/query", { query: query, path: path, type: file_type, limit: limit })
+    end
+
+    def search_index(box:)
+      work("read", box, "POST", "/search/index", {})
+    end
+
+    def search_status(box:)
+      work("read", box, "GET", "/search/status")
+    end
+
+    # Delete the index (a write door).
+    def search_reset(box:)
+      work("write", box, "POST", "/search/reset", {})
+    end
+
     private
+
+    # Call a box's files door: POST /files for +mode+, then +path+ under its url, moved to /boxwork/
+    # for the work service (svc "files" keeps kode-files).
+    def work(mode, box, method, path, body = nil, query: {}, svc: "boxwork")
+      door = at("POST", box, "/files", body: { mode: mode })
+      base = svc == "files" ? door["url"] : door["url"].sub("/files/", "/boxwork/")
+      q = URI.encode_www_form(query.compact)
+      Ide.new(url: base, token: door["token"]).__send__(:http, method, q.empty? ? path : "#{path}?#{q}", body&.compact)
+    end
 
     def at(method, box, tail = "", body: nil, query: {})
       owner, name = owned(box)

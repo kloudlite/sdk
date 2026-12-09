@@ -30,6 +30,19 @@ byte[] step = kl.toolBoxes().download("acme/cad", e.paths.get(0));    // 1 MiB r
 String viewer = kl.toolBoxes().embedUrl("acme/cad");                   // <iframe src="..."> a live view
 ```
 
+## Boxes
+
+A box is a folder of files with capabilities turned on one by one: `code`, `browser`, `authenticator`, `data`, `documents`, `media`, `git`, `ask`, `publish`, `endpoint`, `mail`, `sheet`, `board` and `search`, plus the always-on `grep`, `diff`, `pack` and `unpack`. `capabilities` lists them (`on`, `available`, `sensitive`); `enable` and `disable` take any of them, with the capability's own settings. Each operation is one method named `<capability>_<verb>` (`data_query`, `mail_send`, `ask_question`, ...), and the SDK opens the door the call needs. A box cannot answer its own question; that is the console's.
+
+Methods are camel case (`dataQuery`, `mailSend`, `askQuestion`); an unset optional is `null`, and a free-form value is a JSON string (`boardSet(box, key, "{\"n\":1}", null)`).
+
+```java
+Kloudlite.Boxes b = kl.boxes();
+b.enable(new Kloudlite.EnableCapability().box("notes").capability("data"));
+String r = b.dataQuery("notes", "select count(*) from 'sales.csv'", null);
+String hits = b.grep("notes", "TODO", null, 20L);
+```
+
 A refusal is an `ApiException` with the HTTP `status`, the machine-readable `code` and a `hint` (the server's, else the SDK's `ERROR_HINTS`):
 
 ```java

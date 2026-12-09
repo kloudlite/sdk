@@ -1312,20 +1312,30 @@ public class Kloudlite {
             return api("DELETE", path(box, "/shares"), obj("team", need(team, "team")));
         }
 
+        /** All fourteen capabilities as {@code [{name, on, available, sensitive}]}. */
+        public String capabilities(String box) throws IOException, InterruptedException {
+            return api("GET", path(box, "/capabilities"), null);
+        }
+
         /**
-         * Turn a capability ({@code p.capability}, default "code", the only one) on; the settings
-         * given replace the kept ones. Unset {@code attachKode} attaches Kode's own tools as "kode".
+         * Turn a capability ({@code p.capability}, default "code") on; the settings given replace
+         * the kept ones. {@code p.settings} is the capability's own JSON object ({@code mail}:
+         * {@code {"name":…,"allow":[…]}}, {@code publish}: {@code {"path":…}}), merged after the
+         * {@code code} fields. Unset {@code attachKode} attaches Kode's own tools as "kode".
          */
         public String enable(EnableCapability p) throws IOException, InterruptedException {
             List<String> mcp = new ArrayList<>();
             if (p.mcp != null) for (McpAttachment a : p.mcp) mcp.add(a.json());
-            return api("PUT", capPath(p.box, p.capability), nonEmpty(new Json()
+            String body = nonEmpty(new Json()
                 .raw("limits", nonEmpty(new Json().num("memoryMb", p.memoryMb).num("cellTimeoutMs", p.cellTimeoutMs)))
                 .raw("mcp", p.mcp == null ? null : "[" + String.join(",", mcp) + "]")
-                .bool("attachKode", p.attachKode)));
+                .bool("attachKode", p.attachKode));
+            String more = p.settings == null ? "" : p.settings.trim().replaceAll("^\\{|\\}$", "").trim();
+            if (!more.isEmpty()) body = body == null ? "{" + more + "}" : body.substring(0, body.length() - 1) + "," + more + "}";
+            return api("PUT", capPath(p.box, p.capability), body);
         }
 
-        /** Its settings and files stay. {@code capability} null is "code". */
+        /** Turn any capability off; its settings and files stay. {@code capability} null is "code". */
         public String disable(String box, String capability) throws IOException, InterruptedException {
             return api("DELETE", capPath(box, capability), null);
         }
@@ -1382,6 +1392,347 @@ public class Kloudlite {
             return api("POST", path(box, "/checkpoint"), null);
         }
 
+        // Capabilities, <cap><Verb>: each posts a door (POST /files) for the mode its route needs
+        // (write when it changes the box) and calls it. Unset (null) optionals are left out; a
+        // *Json argument is a JSON value. The answer is the JSON text.
+
+        /** {@code {matches: [{path, line, text}], truncated}}. */
+        public String grep(String box, String pattern, String path, Long limit) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/grep", "pattern", need(pattern, "pattern"), "path", path, "limit", str(limit)), null, true);
+        }
+
+        public String diff(String box, String path, String to) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/diff", "path", need(path, "path"), "to", need(to, "to")), null, true);
+        }
+
+        /** Archive {@code path} into {@code to} ({@code .zip}, {@code .tar}, {@code .tar.gz}, {@code .tar.zst}). */
+        public String pack(String box, String path, String to) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/pack", obj("path", need(path, "path"), "to", need(to, "to")), true);
+        }
+
+        public String unpack(String box, String path, String to) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/unpack", obj("path", need(path, "path"), "to", need(to, "to")), true);
+        }
+
+        public String browserStart(String box) throws IOException, InterruptedException {
+            return api("POST", path(box, "/browser/start"), null);
+        }
+
+        public String browserStop(String box) throws IOException, InterruptedException {
+            return api("POST", path(box, "/browser/stop"), null);
+        }
+
+        /** One action of the browser tool, as {@link BrowserSandboxes#act}; {@code argsJson} is a JSON object or null. */
+        public String browserAction(String box, String action, String argsJson) throws IOException, InterruptedException {
+            String inner = argsJson == null ? "" : argsJson.trim();
+            inner = inner.isEmpty() ? "" : inner.substring(1, inner.length() - 1).trim();
+            return api("POST", path(box, "/browser/actions"),
+                "{\"action\":" + quote(need(action, "action")) + (inner.isEmpty() ? "" : "," + inner) + "}");
+        }
+
+        /** Keep the TOTP secret of an {@code otpauth://totp/} URI; it never comes back out. */
+        public String authenticatorAdd(String box, String uri, String name) throws IOException, InterruptedException {
+            return api("POST", path(box, "/authenticator"), obj("uri", need(uri, "uri"), "name", name));
+        }
+
+        public String authenticatorList(String box) throws IOException, InterruptedException {
+            return api("GET", path(box, "/authenticator"), null);
+        }
+
+        public String authenticatorCode(String box, String name) throws IOException, InterruptedException {
+            return api("POST", path(box, "/authenticator/" + seg(need(name, "name")) + "/code"), null);
+        }
+
+        public String authenticatorRm(String box, String name) throws IOException, InterruptedException {
+            return api("DELETE", path(box, "/authenticator/" + seg(need(name, "name"))), null);
+        }
+
+        /** SQL over the box's files and tables (a write door); {@code to} writes the rows to a file. */
+        public String dataQuery(String box, String sql, String to) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/data/query", obj("sql", need(sql, "sql"), "to", to), false);
+        }
+
+        public String dataTables(String box) throws IOException, InterruptedException {
+            return work("read", box, "GET", "/data/tables", null, false);
+        }
+
+        public String dataDescribe(String box, String name, String path) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/data/describe", "name", name, "path", path), null, false);
+        }
+
+        public String documentsText(String box, String doc) throws IOException, InterruptedException {
+            return work("read", box, "POST", "/documents/text", obj("doc", need(doc, "doc")), false);
+        }
+
+        public String documentsInfo(String box, String doc) throws IOException, InterruptedException {
+            return work("read", box, "POST", "/documents/info", obj("doc", need(doc, "doc")), false);
+        }
+
+        public String documentsConvert(String box, String doc, String out, String sheet) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/documents/convert", obj("doc", need(doc, "doc"), "out", need(out, "out"), "sheet", sheet), false);
+        }
+
+        public String documentsRender(String box, String doc, String out, String pages, Long dpi) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/documents/render", new Json().str("doc", need(doc, "doc")).str("out", need(out, "out"))
+                .str("pages", pages).num("dpi", dpi).toString(), false);
+        }
+
+        public String documentsOcr(String box, String doc, String pages) throws IOException, InterruptedException {
+            return work("read", box, "POST", "/documents/ocr", obj("doc", need(doc, "doc"), "pages", pages), false);
+        }
+
+        /** {@code op} is "merge" ({@code docs}), "split" ({@code doc}) or "pages" (keep {@code pages} of {@code doc}). */
+        public String documentsPdf(String box, String op, String out, String doc, List<String> docs, String pages)
+                throws IOException, InterruptedException {
+            return work("write", box, "POST", "/documents/pdf", new Json().str("op", need(op, "op")).str("out", need(out, "out"))
+                .str("doc", doc).raw("docs", docs == null ? null : strings(docs)).str("pages", pages).toString(), false);
+        }
+
+        /** {@code blocksJson} and {@code sheetsJson} are JSON arrays, {@code replaceJson} a JSON object of strings; all optional. */
+        public String documentsWrite(String box, String out, String blocksJson, String sheetsJson, String template, String replaceJson)
+                throws IOException, InterruptedException {
+            return work("write", box, "POST", "/documents/write", new Json().str("out", need(out, "out")).raw("blocks", blocksJson)
+                .raw("sheets", sheetsJson).str("template", template).raw("replace", replaceJson).toString(), false);
+        }
+
+        public String mediaProbe(String box, String path) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/media/probe", "path", need(path, "path")), null, false);
+        }
+
+        public String mediaConvert(String box, String path, String to, Long height) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/media/convert", media(path, to, height).toString(), false);
+        }
+
+        public String mediaTrim(String box, String path, String to, Double startS, Double endS, Long height)
+                throws IOException, InterruptedException {
+            return work("write", box, "POST", "/media/trim", media(path, to, height).dbl("start_s", startS).dbl("end_s", need(endS, "endS")).toString(), false);
+        }
+
+        public String mediaThumbnail(String box, String path, String to, Double atS, Long height) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/media/thumbnail", media(path, to, height).dbl("at_s", atS).toString(), false);
+        }
+
+        public String mediaFrames(String box, String path, String to, Double everyS, Long maxFrames, Long height)
+                throws IOException, InterruptedException {
+            return work("write", box, "POST", "/media/frames", media(path, to, height).dbl("every_s", everyS).num("max_frames", maxFrames).toString(), false);
+        }
+
+        public String mediaTranscribe(String box, String path, String to, String transcript, String language)
+                throws IOException, InterruptedException {
+            return work("write", box, "POST", "/media/transcribe", media(path, to, null).str("transcript", transcript).str("language", language).toString(), false);
+        }
+
+        /** A long media call answers "running" with its id; poll it here. */
+        public String mediaJob(String box, String jobId) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/media/job", "id", need(jobId, "jobId")), null, false);
+        }
+
+        private static Json media(String path, String to, Long height) {
+            return new Json().str("path", need(path, "path")).str("to", to).num("height", height);
+        }
+
+        public String gitClone(String box, String url, String repo, String branch, Long depth, String token, String gitUser)
+                throws IOException, InterruptedException {
+            return work("write", box, "POST", "/git/clone", new Json().str("url", need(url, "url")).str("repo", repo)
+                .str("branch", branch).num("depth", depth).str("token", token).str("user", gitUser).toString(), false);
+        }
+
+        public String gitStatus(String box, String repo) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/git/status", "repo", need(repo, "repo")), null, false);
+        }
+
+        public String gitLog(String box, String repo, String rev, Long count) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/git/log", "repo", need(repo, "repo"), "rev", rev, "limit", str(count)), null, false);
+        }
+
+        public String gitDiff(String box, String repo, String rev, String against, boolean staged, String file)
+                throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/git/diff", "repo", need(repo, "repo"), "from", rev, "to", against,
+                "staged", staged ? "true" : null, "path", file), null, false);
+        }
+
+        public String gitShow(String box, String repo, String rev, String file) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/git/show", "repo", need(repo, "repo"), "rev", rev, "path", file), null, false);
+        }
+
+        /** {@code op} "list" (null; a read door), "create" or "switch" (a write door). */
+        public String gitBranch(String box, String repo, String op, String branch, String rev) throws IOException, InterruptedException {
+            return work(op == null || op.equals("list") ? "read" : "write", box, "POST", "/git/branch",
+                obj("repo", need(repo, "repo"), "op", op, "name", branch, "from", rev), false);
+        }
+
+        public String gitAdd(String box, String repo, List<String> paths) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/git/add", new Json().str("repo", need(repo, "repo")).raw("paths", strings(need(paths, "paths"))).toString(), false);
+        }
+
+        public String gitCommit(String box, String repo, String message) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/git/commit", obj("repo", need(repo, "repo"), "message", need(message, "message")), false);
+        }
+
+        public String gitPull(String box, String repo, String token, String gitUser) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/git/pull", obj("repo", need(repo, "repo"), "token", token, "user", gitUser), false);
+        }
+
+        public String gitPush(String box, String repo, String branch, String token, String gitUser) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/git/push", obj("repo", need(repo, "repo"), "branch", branch, "token", token, "user", gitUser), false);
+        }
+
+        /** Ask the person a question; {@code kind} is approve, choice, text or secret. Answering is the console's alone. 201 with the question's {@code id}. */
+        public String askQuestion(String box, String kind, String question, List<String> options) throws IOException, InterruptedException {
+            return api("POST", path(box, "/ask"), new Json().str("kind", need(kind, "kind")).str("question", need(question, "question"))
+                .raw("options", options == null ? null : strings(options)).toString());
+        }
+
+        public String askList(String box) throws IOException, InterruptedException {
+            return api("GET", path(box, "/ask"), null);
+        }
+
+        /** One long-poll ({@code wait} seconds, null for the default); {@code answer} is null until answered, so call again. */
+        public String askWait(String box, String questionId, Long wait) throws IOException, InterruptedException {
+            return api("GET", withQuery(path(box, "/ask/" + seg(need(questionId, "questionId"))), "wait", str(wait)), null);
+        }
+
+        public String askCancel(String box, String questionId) throws IOException, InterruptedException {
+            return api("DELETE", path(box, "/ask/" + seg(need(questionId, "questionId"))), null);
+        }
+
+        public String mailAddress(String box) throws IOException, InterruptedException {
+            return work("read", box, "GET", "/mail/address", null, true);
+        }
+
+        /** The inbox, newest first. */
+        public String mailList(String box, Long limit) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/mail/list", "limit", str(limit)), null, true);
+        }
+
+        /** One inbox message by its path; a non-null {@code saveTo} also saves its attachments there (a write door). */
+        public String mailRead(String box, String message, String saveTo) throws IOException, InterruptedException {
+            String p = withQuery("/mail/read", "path", need(message, "message"), "to", saveTo);
+            return saveTo == null ? work("read", box, "GET", p, null, true) : work("write", box, "POST", p, null, true);
+        }
+
+        public String mailSend(String box, List<String> recipients, String subject, String text, String html,
+                               List<String> attachments, String replyTo) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/mail/send", new Json().raw("to", strings(need(recipients, "recipients")))
+                .str("subject", need(subject, "subject")).str("text", text).str("html", html)
+                .raw("attachments", attachments == null ? null : strings(attachments)).str("reply_to", replyTo).toString(), false);
+        }
+
+        public String mailSent(String box, Long limit) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/mail/sent", "limit", str(limit)), null, false);
+        }
+
+        public String sheetList(String box) throws IOException, InterruptedException {
+            return work("read", box, "GET", "/sheet/list", null, false);
+        }
+
+        public String sheetCreate(String box, String workbook) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/sheet/create", obj("workbook", need(workbook, "workbook")), false);
+        }
+
+        public String sheetRead(String box, String workbook, String sheet, String range) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/sheet/read", "workbook", need(workbook, "workbook"), "sheet", sheet, "range", range), null, false);
+        }
+
+        /** {@code cellsJson} is the JSON of the cells to write. */
+        public String sheetWrite(String box, String workbook, String sheet, String cellsJson) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/sheet/write", new Json().str("workbook", need(workbook, "workbook")).str("sheet", sheet)
+                .raw("cells", need(cellsJson, "cellsJson")).toString(), false);
+        }
+
+        public String sheetImport(String box, String workbook, String xlsx) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/sheet/import", obj("workbook", need(workbook, "workbook"), "xlsx", need(xlsx, "xlsx")), false);
+        }
+
+        public String sheetExport(String box, String workbook, String xlsx) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/sheet/export", obj("workbook", need(workbook, "workbook"), "xlsx", need(xlsx, "xlsx")), false);
+        }
+
+        public String sheetDelete(String box, String workbook) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/sheet/delete", obj("workbook", need(workbook, "workbook")), false);
+        }
+
+        public String boardNote(String box, String note) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/board/notes", obj("note", need(note, "note")), false);
+        }
+
+        public String boardNotes(String box, Long after) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/board/notes", "after", str(after)), null, false);
+        }
+
+        public String boardGet(String box, String key) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/board/kv", "key", need(key, "key")), null, false);
+        }
+
+        /** Set a key to {@code valueJson}; with a {@code version} only if it is still that version (compare-and-swap). */
+        public String boardSet(String box, String key, String valueJson, Long version) throws IOException, InterruptedException {
+            return work("write", box, "PUT", "/board/kv", new Json().str("key", need(key, "key")).raw("value", need(valueJson, "valueJson"))
+                .num("version", version).toString(), false);
+        }
+
+        public String boardDelete(String box, String key, Long version) throws IOException, InterruptedException {
+            return work("write", box, "DELETE", withQuery("/board/kv", "key", need(key, "key"), "version", str(version)), null, false);
+        }
+
+        public String boardKeys(String box, String prefix) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/board/keys", "prefix", prefix), null, false);
+        }
+
+        /** A lease lock; the answer's fence token goes to {@link #boardRenew} and {@link #boardUnlock}. */
+        public String boardLock(String box, String lock, Long ttlSecs) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/board/lock", new Json().str("lock", need(lock, "lock")).num("ttl_secs", ttlSecs).toString(), false);
+        }
+
+        public String boardRenew(String box, String lock, long fence, Long ttlSecs) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/board/renew", new Json().str("lock", need(lock, "lock")).num("fence", fence).num("ttl_secs", ttlSecs).toString(), false);
+        }
+
+        public String boardUnlock(String box, String lock, long fence) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/board/unlock", new Json().str("lock", need(lock, "lock")).num("fence", fence).toString(), false);
+        }
+
+        public String boardPublish(String box, String eventJson) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/board/events", new Json().raw("event", need(eventJson, "eventJson")).toString(), false);
+        }
+
+        public String boardEvents(String box, Long after, Long waitSecs) throws IOException, InterruptedException {
+            return work("read", box, "GET", withQuery("/board/events", "after", str(after), "wait_secs", str(waitSecs)), null, false);
+        }
+
+        public String searchQuery(String box, String query, String path, String fileType, Long limit) throws IOException, InterruptedException {
+            return work("read", box, "POST", "/search/query", new Json().str("query", need(query, "query")).str("path", path)
+                .str("type", fileType).num("limit", limit).toString(), false);
+        }
+
+        public String searchIndex(String box) throws IOException, InterruptedException {
+            return work("read", box, "POST", "/search/index", "{}", false);
+        }
+
+        public String searchStatus(String box) throws IOException, InterruptedException {
+            return work("read", box, "GET", "/search/status", null, false);
+        }
+
+        /** Delete the index (a write door). */
+        public String searchReset(String box) throws IOException, InterruptedException {
+            return work("write", box, "POST", "/search/reset", "{}", false);
+        }
+
+        /**
+         * Call a box's files door: {@code POST /files} for {@code mode}, then {@code path} under its
+         * url, moved to {@code /boxwork/} for the work service ({@code files}: keep {@code kode-files}).
+         */
+        private String work(String mode, String box, String method, String path, String body, boolean files)
+                throws IOException, InterruptedException {
+            String door = api("POST", path(box, "/files"), obj("mode", mode));
+            String url = field(door, "url");
+            return new Ide(new IdeOptions().url(files ? url : url.replace("/files/", "/boxwork/")).token(field(door, "token")))
+                .send(method, path, body);
+        }
+
+        private static String str(Long n) {
+            return n == null ? null : n.toString();
+        }
+
         private String capPath(String box, String capability) {
             return path(box, "/capabilities/" + seg(capability == null ? "code" : capability));
         }
@@ -1409,6 +1760,7 @@ public class Kloudlite {
         private Long memoryMb, cellTimeoutMs;
         private List<McpAttachment> mcp;
         private Boolean attachKode;
+        private String settings;
 
         public EnableCapability box(String v) { box = v; return this; }
         /** Unset is "code". */
@@ -1418,6 +1770,8 @@ public class Kloudlite {
         public EnableCapability mcp(McpAttachment... v) { mcp = Arrays.asList(v); return this; }
         /** Unset attaches Kode's own tools as "kode". */
         public EnableCapability attachKode(boolean v) { attachKode = v; return this; }
+        /** Another capability's own settings, a JSON object. */
+        public EnableCapability settings(String json) { settings = json; return this; }
     }
 
     public static final class RunCell {

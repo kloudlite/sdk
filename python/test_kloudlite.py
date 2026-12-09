@@ -140,5 +140,48 @@ class ToolBoxTest(unittest.TestCase):
         self.assertEqual(f.seen[0]["body"], {"action": "ask_human", "reason": "captcha", "wait_secs": 300})
 
 
+class BoxCapabilityTest(unittest.TestCase):
+    def setUp(self):
+        def h(s):
+            if s["path"].startswith("/v1/boxes/docs/files"):
+                return 200, {"url": self.f.base + "/files/vol-1", "token": "door", "mode": s["body"]["mode"]}
+            return 200, {"ok": True}
+        self.f = Fake(h)
+        self.b = self.f.kl.boxes
+
+    def tearDown(self):
+        self.f.close()
+
+    def last(self):
+        return self.f.seen[-1]
+
+    def test_api_routes(self):
+        self.b.capabilities(box="docs")
+        self.assertEqual((self.last()["method"], self.last()["path"]), ("GET", "/v1/boxes/docs/capabilities"))
+        self.b.enable(box="docs", capability="mail", settings={"name": "docs", "allow": ["a@b.c"]})
+        self.assertEqual((self.last()["method"], self.last()["path"], self.last()["body"]),
+                         ("PUT", "/v1/boxes/docs/capabilities/mail", {"name": "docs", "allow": ["a@b.c"]}))
+        self.b.ask_question(box="docs", kind="approve", question="Ship?")
+        self.assertEqual((self.last()["method"], self.last()["path"], self.last()["body"]),
+                         ("POST", "/v1/boxes/docs/ask", {"kind": "approve", "question": "Ship?"}))
+        self.assertFalse(hasattr(self.b, "ask_answer"))
+
+    def test_boxwork_door(self):
+        self.b.data_query(box="docs", sql="select 1")
+        door, call = self.f.seen[-2:]
+        self.assertEqual((door["path"], door["body"]), ("/v1/boxes/docs/files", {"mode": "write"}))
+        self.assertEqual((call["method"], call["path"], call["auth"], call["body"]),
+                         ("POST", "/boxwork/vol-1/data/query", "Bearer door", {"sql": "select 1"}))
+        self.b.mail_send(box="docs", recipients=["a@b.c"], subject="hi", text="yo")
+        self.assertEqual((self.last()["path"], self.last()["body"]),
+                         ("/boxwork/vol-1/mail/send", {"to": ["a@b.c"], "subject": "hi", "text": "yo"}))
+
+    def test_files_door(self):
+        self.b.grep(box="docs", pattern="todo", limit=5)
+        door, call = self.f.seen[-2:]
+        self.assertEqual(door["body"], {"mode": "read"})
+        self.assertEqual((call["method"], call["path"]), ("GET", "/files/vol-1/grep?pattern=todo&limit=5"))
+
+
 if __name__ == "__main__":
     unittest.main()

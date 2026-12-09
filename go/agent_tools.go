@@ -52,6 +52,9 @@ type BoxCode struct {
 	CellTimeoutMs int64
 	MCP           []MCPAttachment
 	AttachKode    *bool
+	// Settings is another capability's own body (mail: name, allow; publish:
+	// path; browser: locale, viewport, ...), merged over the fields above.
+	Settings map[string]any
 }
 
 // body is the settings as the wire has them, empty fields left out.
@@ -65,6 +68,9 @@ func (r BoxCode) body() map[string]any {
 	}
 	if r.AttachKode != nil {
 		body["attachKode"] = *r.AttachKode
+	}
+	for k, v := range r.Settings {
+		body[k] = v
 	}
 	return body
 }
@@ -172,8 +178,8 @@ func (s *Boxes) Unshare(box, team string) error {
 	return s.at("DELETE", box, "/shares", nil, map[string]string{"team": team}, nil)
 }
 
-// Enable turns capability ("code", the only one; empty is "code") on; the
-// settings given replace the kept ones.
+// Enable turns capability (empty is "code") on; the settings given replace
+// the kept ones.
 func (s *Boxes) Enable(box, capability string, settings BoxCode) (map[string]any, error) {
 	if capability == "" {
 		capability = "code"
@@ -185,7 +191,7 @@ func (s *Boxes) Enable(box, capability string, settings BoxCode) (map[string]any
 	return s.obj("PUT", box, "/capabilities/"+seg(capability), body)
 }
 
-// Disable turns capability (empty is "code") off; its settings and files stay.
+// Disable turns any capability (empty is "code") off; its settings and files stay.
 func (s *Boxes) Disable(box, capability string) (map[string]any, error) {
 	if capability == "" {
 		capability = "code"

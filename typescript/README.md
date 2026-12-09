@@ -56,3 +56,16 @@ try {
 ```
 
 Requires Node 20.16 or newer.
+
+## Boxes
+
+A box is a folder of files with capabilities turned on one by one: `code`, `browser`, `authenticator`, `data`, `documents`, `media`, `git`, `ask`, `publish`, `endpoint`, `mail`, `sheet`, `board` and `search`, plus the always-on `grep`, `diff`, `pack` and `unpack`. `capabilities` lists them (`on`, `available`, `sensitive`); `enable` and `disable` take any of them, with the capability's own settings. Each operation is one method named `<capability>_<verb>` (`data_query`, `mail_send`, `ask_question`, ...), and the SDK opens the door the call needs. A box cannot answer its own question; that is the console's.
+
+Methods are camel case: `dataQuery`, `mailSend`, `askQuestion`.
+
+```ts
+const b = kl.boxes;
+await b.enable({ box: "notes", capability: "data" });
+const r = await b.dataQuery({ box: "notes", sql: "select count(*) from 'sales.csv'" });
+const hits = await b.grep({ box: "notes", pattern: "TODO", limit: 20 });
+```
