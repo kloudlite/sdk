@@ -112,21 +112,28 @@ class ToolBoxTest(unittest.TestCase):
         self.assertEqual((f.seen[2]["method"], f.seen[2]["path"]), ("DELETE", "/v1/boxes/notes/capabilities/code"))
         f.kl.tool_boxes.control(box="cad", action="take")
         self.assertEqual((f.seen[3]["path"], f.seen[3]["body"]), ("/v1/tool-boxes/cad/control", {"action": "take"}))
+        self.assertFalse(hasattr(f.kl, "browser_sandboxes"))
         for gone in ("snapshots", "take_snapshot", "restore", "clone"):
             self.assertFalse(hasattr(f.kl.boxes, gone))
-            self.assertFalse(hasattr(f.kl.browser_sandboxes, gone))
 
     def test_browser_targets_flatten_and_server_hint_wins(self):
         f = Fake(lambda s: (400, {"code": "AMBIGUOUS", "message": "3 match", "hint": "add nth"})
                  if s["body"].get("action") == "click" else (200, {"ok": True}))
         self.addCleanup(f.close)
-        f.kl.browser_sandboxes.type(sandbox="b", target={"text": "Message", "nth": 1}, value="hi")
+        f.kl.boxes.browser_type(box="b", target={"text": "Message", "nth": 1}, value="hi")
         self.assertEqual(f.seen[0]["body"], {"text": "Message", "nth": 1, "value": "hi", "action": "type"})
-        f.kl.browser_sandboxes.snapshot(sandbox="b", max_chars=2000, interactive_only=True, offset=40)
+        f.kl.boxes.browser_snapshot(box="b", max_chars=2000, interactive_only=True, offset=40)
         self.assertEqual(f.seen[1]["body"], {"max_chars": 2000, "interactive_only": True, "offset": 40, "action": "snapshot"})
         with self.assertRaises(ApiError) as cm:
-            f.kl.browser_sandboxes.click(sandbox="b", target={"x": 1, "y": 2})
+            f.kl.boxes.browser_click(box="b", target={"x": 1, "y": 2})
         self.assertEqual((cm.exception.code, cm.exception.hint), ("AMBIGUOUS", "add nth"))
+        self.assertEqual(f.seen[2]["path"], "/v1/boxes/b/browser/actions")
+        f.kl.boxes.browser_navigate(box="b", url="https://example.com")
+        self.assertEqual(f.seen[3]["body"], {"action": "navigate", "url": "https://example.com"})
+        f.kl.boxes.browser_door(box="b", mode="view")
+        self.assertEqual((f.seen[4]["path"], f.seen[4]["body"]), ("/v1/boxes/b/browser/door", {"mode": "view"}))
+        f.kl.boxes.browser_control(box="b", action="take")
+        self.assertEqual((f.seen[5]["path"], f.seen[5]["body"]), ("/v1/boxes/b/browser/control", {"action": "take"}))
 
     def test_ask_human_loops_while_waiting(self):
         n = [0]
@@ -137,7 +144,7 @@ class ToolBoxTest(unittest.TestCase):
                          else {"state": "handed_back", "handedBack": True, "controller": "agent"})
         f = Fake(h)
         self.addCleanup(f.close)
-        r = f.kl.browser_sandboxes.ask_human(sandbox="b", reason="captcha", wait_secs=300)
+        r = f.kl.boxes.browser_ask_human(box="b", reason="captcha", wait_secs=300)
         self.assertEqual(r["state"], "handed_back")
         self.assertEqual(len(f.seen), 3)
         self.assertEqual(f.seen[0]["body"], {"action": "ask_human", "reason": "captcha", "wait_secs": 300})

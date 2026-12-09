@@ -51,7 +51,7 @@ import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
 public class Kloudlite {
-    public static final String VERSION = "0.9.0";
+    public static final String VERSION = "0.9.1";
     static final String NO_LOGIN = "no Kode login: pass token(), set KODE_TOKEN, or run kode login";
     static final String EXPIRED = "the Kode login has expired: run kode login";
     /** The CLI moved its api here; a saved login against the old host is read as the new one (kode config.rs MOVED). */
@@ -90,7 +90,7 @@ public class Kloudlite {
         }
     }
 
-    /** What to do about each code of a tool box or browser sandbox, when the server sends no {@code hint}. */
+    /** What to do about each code of a tool box, when the server sends no {@code hint}. */
     public static final Map<String, String> ERROR_HINTS = Map.ofEntries(
         Map.entry("STOPPED", "start the box, then repeat the action; nothing starts one implicitly"),
         Map.entry("RUNNING_LIMIT", "stop another running box first, or create this one with running: false"),
@@ -134,7 +134,6 @@ public class Kloudlite {
     private final Pipelines pipelines = new Pipelines();
     private final Boxes boxes = new Boxes();
     private final McpServers mcpServers = new McpServers();
-    private final BrowserSandboxes browserSandboxes = new BrowserSandboxes();
     private final ToolBoxes toolBoxes = new ToolBoxes();
 
     /** The login of {@code kode}: argument-free discovery. */
@@ -253,11 +252,6 @@ public class Kloudlite {
     /** MCP servers that boxes attach: {@code /v1/mcp-servers}. */
     public McpServers mcpServers() {
         return mcpServers;
-    }
-
-    /** Cloud browsers that keep their state: {@code /v1/browser-sandboxes}. */
-    public BrowserSandboxes browserSandboxes() {
-        return browserSandboxes;
     }
 
     /** Engines of a kind (phase 1: {@code forma}, 3D modeling) in a VM of their own: {@code /v1/tool-boxes}. */
@@ -1289,7 +1283,7 @@ public class Kloudlite {
         return obj("from", need(snapshot, "snapshot"));
     }
 
-    /** {@code {"box", "snapshot"?}}, the {@code from} of a browser or tool-box create; null when no box. */
+    /** {@code {"box", "snapshot"?}}, the {@code from} of a tool-box create; null when no box. */
     static String fromOf(String box, String snapshot) {
         return box == null ? null : new Json().str("box", box).str("snapshot", snapshot).toString();
     }
@@ -1569,12 +1563,152 @@ public class Kloudlite {
             return api("POST", path(box, "/browser/stop"), null);
         }
 
-        /** One action of the browser tool, as {@link BrowserSandboxes#act}; {@code argsJson} is a JSON object or null. */
+        /** One action of the browser tool, ; {@code argsJson} is a JSON object or null. */
         public String browserAction(String box, String action, String argsJson) throws IOException, InterruptedException {
             String inner = argsJson == null ? "" : argsJson.trim();
             inner = inner.isEmpty() ? "" : inner.substring(1, inner.length() - 1).trim();
             return api("POST", path(box, "/browser/actions"),
                 "{\"action\":" + quote(need(action, "action")) + (inner.isEmpty() ? "" : "," + inner) + "}");
+        }
+
+        // ── typed helpers: each is one {@link #browserAction} with the action's wire arguments ──
+
+        /**
+         * The page as an accessibility tree with refs: {@code {tab, url, title, tree, refs, truncated,
+         * next_offset?, challenge?, hint?}}. {@code scope} (a ref or text) narrows it; {@code offset}
+         * (lines) pages on from {@code next_offset}; {@code challenge} says why the page looks like a
+         * captcha, which only a person may go on from (see {@link #browserAskHuman}).
+         */
+        public String browserSnapshot(BrowserSnapshot p) throws IOException, InterruptedException {
+            return run(p.box, "snapshot", new Json().str("tab", p.tab).str("scope", p.scope)
+                .num("max_chars", p.maxChars).bool("interactive_only", p.interactiveOnly).num("offset", p.offset));
+        }
+
+        /** Answers what the click changed: {@code {url?, navigated?, opened_tab?, dialog?, message?}}. */
+        public String browserClick(BrowserClick p) throws IOException, InterruptedException {
+            return run(p.box, "click", Target.flat(new Json(), p.target).str("button", p.button)
+                .num("count", p.count).raw("modifiers", p.modifiers == null ? null : strings(p.modifiers)));
+        }
+
+        public String browserDblclick(BrowserClick p) throws IOException, InterruptedException {
+            return run(p.box, "dblclick", Target.flat(new Json(), p.target).str("button", p.button)
+                .raw("modifiers", p.modifiers == null ? null : strings(p.modifiers)));
+        }
+
+        /** Drag {@code target} onto {@code to} (a target) or the point {@code toX}/{@code toY}. */
+        public String browserDrag(BrowserDrag p) throws IOException, InterruptedException {
+            Json j = Target.flat(new Json(), p.target);
+            if (p.to != null) j.raw("to", p.to.into(new Json()).toString());
+            return run(p.box, "drag", j.dbl("to_x", p.toX).dbl("to_y", p.toY));
+        }
+
+        public String browserHover(BrowserOn p) throws IOException, InterruptedException {
+            return run(p.box, "hover", Target.flat(new Json(), p.target));
+        }
+
+        public String browserFocus(BrowserOn p) throws IOException, InterruptedException {
+            return run(p.box, "focus", Target.flat(new Json(), p.target));
+        }
+
+        /** Type {@code value} into the target; {@code submit} presses Enter after. */
+        public String browserType(BrowserType p) throws IOException, InterruptedException {
+            return run(p.box, "type", Target.flat(new Json(), p.target).str("value", need(p.value, "value"))
+                .bool("submit", p.submit));
+        }
+
+        public String browserSelect(BrowserType p) throws IOException, InterruptedException {
+            return run(p.box, "select", Target.flat(new Json(), p.target).str("value", need(p.value, "value")));
+        }
+
+        /** Put a file into a file input: {@code path} in the box's files, or {@code name} with {@code contentB64}. */
+        public String browserUpload(BrowserUpload p) throws IOException, InterruptedException {
+            return run(p.box, "upload", Target.flat(new Json(), p.target).str("path", p.path)
+                .str("name", p.name).str("content_b64", p.contentB64));
+        }
+
+        /** No target: the page; a target alone: into view; {@code direction} with {@code amount} (CSS px) wheels there. */
+        public String browserScroll(BrowserScroll p) throws IOException, InterruptedException {
+            return run(p.box, "scroll", Target.flat(new Json(), p.target).str("direction", p.direction)
+                .dbl("amount", p.amount));
+        }
+
+        /** {@code innerText} of the target, the page, or a downloaded {@code file}: {@code {text, chars, truncated}}. */
+        public String browserReadText(BrowserReadText p) throws IOException, InterruptedException {
+            return run(p.box, "read_text", Target.flat(new Json(), p.target).num("max_chars", p.maxChars)
+                .str("file", p.file));
+        }
+
+        /** Wait for one of {@code text}, {@code selector}, {@code url} (contains), {@code ref} or {@code idle}; {@code gone} waits for it to go away. */
+        public String browserWaitFor(BrowserWaitFor p) throws IOException, InterruptedException {
+            return run(p.box, "wait_for", new Json().str("text", p.text).str("selector", p.selector)
+                .str("url", p.url).str("ref", p.ref).bool("idle", p.idle).bool("gone", p.gone)
+                .num("timeout_ms", p.timeoutMs).str("tab", p.tab));
+        }
+
+        /** Answer the tab's open JS dialog. */
+        public String browserDialog(BrowserDialog p) throws IOException, InterruptedException {
+            return run(p.box, "dialog", new Json().bool("accept", need(p.accept, "accept"))
+                .str("prompt_text", p.promptText).str("tab", p.tab));
+        }
+
+        public String browserSwitchTab(String box, String tab) throws IOException, InterruptedException {
+            return run(box, "switch_tab", new Json().str("tab", need(tab, "tab")));
+        }
+
+        /** Play, pause, seek (to {@code time} seconds), mute or unmute a video or audio element. */
+        public String browserMedia(BrowserMedia p) throws IOException, InterruptedException {
+            return run(p.box, "media", Target.flat(new Json(), need(p.target, "target"))
+                .str("op", need(p.op, "op")).dbl("time", p.time));
+        }
+
+        /** Finished downloads and those still running: {@code {files, in_progress}}. */
+        public String browserDownloads(String box) throws IOException, InterruptedException {
+            return run(box, "downloads", new Json());
+        }
+
+        /** Open {@code url} in the active tab (or {@code tab}, which may be null). */
+        public String browserNavigate(String box, String url, String tab) throws IOException, InterruptedException {
+            return run(box, "navigate", new Json().str("url", need(url, "url")).str("tab", tab));
+        }
+
+        /** {@code {bytes, image: {mime, data_b64}}}; {@code full} is the whole page, {@code format} png or jpeg (null is png). */
+        public String browserScreenshot(String box, String tab, Boolean full, String format) throws IOException, InterruptedException {
+            return run(box, "screenshot", new Json().str("tab", tab).bool("full", full).str("format", format));
+        }
+
+        /** The open tabs. */
+        public String browserTabs(String box) throws IOException, InterruptedException {
+            return run(box, "tabs", new Json());
+        }
+
+        /** {@code {url, token, expires_at}} (the token lasts 10 minutes): mode "control" can send input, "view" only watches. */
+        public String browserDoor(String box, String mode) throws IOException, InterruptedException {
+            return api("POST", path(box, "/browser/door"), obj("mode", need(mode, "mode")));
+        }
+
+        /** "take": a person takes control from the agent; "release" hands it back. */
+        public String browserControl(String box, String action) throws IOException, InterruptedException {
+            return api("POST", path(box, "/browser/control"), obj("action", need(action, "action")));
+        }
+
+        /**
+         * Ask a person to take over (a captcha, a login) and wait until they hand back or
+         * {@code waitSecs} runs out. The service holds each call up to 50 s and answers
+         * {@code waiting}; this calls again (the same ask) until the state is not {@code waiting}.
+         * Answers {@code {state, handedBack, controller, remaining_secs?, hint?}}.
+         */
+        public String browserAskHuman(BrowserAskHuman p) throws IOException, InterruptedException {
+            String body = new Json().str("action", "ask_human").str("reason", need(p.reason, "reason"))
+                .num("wait_secs", p.waitSecs).toString();
+            while (true) {
+                String r = exchange("POST", path(p.box, "/browser/actions"), body, "application/json",
+                    Duration.ofSeconds(70)).body();
+                if (!"waiting".equals(text(JsonReader.parsed(r).get("state")))) return r;
+            }
+        }
+
+        private String run(String box, String action, Json args) throws IOException, InterruptedException {
+            return browserAction(need(box, "box"), action, args.toString());
         }
 
         /** Keep the TOTP secret of an {@code otpauth://totp/} URI; it never comes back out. */
@@ -1724,7 +1858,7 @@ public class Kloudlite {
             return work("write", box, "POST", "/git/push", obj("repo", need(repo, "repo"), "branch", branch, "token", token, "user", gitUser), false);
         }
 
-        /** Ask the person a question; {@code kind} is approve, choice, text or secret. Answering is the console's alone. 201 with the question's {@code id}. */
+        /** Ask the person a question; {@code kind} is approve, choose, text or secret. Answering is the console's alone. 201 with the question's {@code id}. */
         public String askQuestion(String box, String kind, String question, List<String> options) throws IOException, InterruptedException {
             return api("POST", path(box, "/ask"), new Json().str("kind", need(kind, "kind")).str("question", need(question, "question"))
                 .raw("options", options == null ? null : strings(options)).toString());
@@ -2037,210 +2171,6 @@ public class Kloudlite {
         }
     }
 
-    /**
-     * Cloud Chromium browsers that keep cookies, storage, tabs and downloads, over
-     * {@code /v1/browser-sandboxes}. A sandbox is named {@code "name"}, {@code "team/name"} or by its id.
-     */
-    public class BrowserSandboxes {
-        /** 201; it starts running unless {@code running(false)}. */
-        public String create(CreateBrowserSandbox p) throws IOException, InterruptedException {
-            String[] on = owned(need(p.sandbox, "sandbox"));
-            return api("POST", "/v1/browser-sandboxes", new Json()
-                .str("name", on[1]).str("team", on[0])
-                .num("sizeGb", need(p.sizeGb, "sizeGb"))
-                .str("locale", p.locale).str("timezone", p.timezone)
-                .raw("viewport", p.width == null ? null : "{\"width\":" + p.width + ",\"height\":" + p.height + "}")
-                .raw("limits", nonEmpty(new Json().num("tabs", p.tabs).num("memoryMb", p.memoryMb)))
-                .bool("running", p.running)
-                .num("idleStopMinutes", p.idleStopMinutes)
-                .toString());
-        }
-
-        public String list(String team) throws IOException, InterruptedException {
-            return api("GET", "/v1/browser-sandboxes" + query("team", team), null);
-        }
-
-        public String get(String sandbox) throws IOException, InterruptedException {
-            return api("GET", path(sandbox, ""), null);
-        }
-
-        /** 202; its state, downloads and snapshots go with it. */
-        public String delete(String sandbox) throws IOException, InterruptedException {
-            return api("DELETE", path(sandbox, ""), null);
-        }
-
-        public String resize(String sandbox, long sizeGb) throws IOException, InterruptedException {
-            return api("PUT", path(sandbox, "/size"), "{\"sizeGb\":" + sizeGb + "}");
-        }
-
-        /** Minutes unused before a running browser stops itself (0..=1440, 0 never); from the next start. */
-        public String setIdle(String sandbox, long minutes) throws IOException, InterruptedException {
-            return api("PATCH", path(sandbox, ""), "{\"idleStopMinutes\":" + minutes + "}");
-        }
-
-        /** 409 RUNNING_LIMIT past 3 running; 503 NO_CAPACITY means try again. */
-        public String start(String sandbox) throws IOException, InterruptedException {
-            return api("POST", path(sandbox, "/start"), null);
-        }
-
-        /** Saves the state and closes the browser. */
-        public String stop(String sandbox) throws IOException, InterruptedException {
-            return api("POST", path(sandbox, "/stop"), null);
-        }
-
-        /**
-         * One action of the browser tool; {@code argsJson} is a JSON object of its own arguments
-         * (e.g. {@code {"url": "https://example.com"}} for "navigate"), or null.
-         */
-        public String act(String sandbox, String action, String argsJson) throws IOException, InterruptedException {
-            String inner = argsJson == null ? "" : argsJson.trim();
-            inner = inner.isEmpty() ? "" : inner.substring(1, inner.length() - 1).trim();
-            return api("POST", path(sandbox, "/actions"),
-                "{\"action\":" + quote(need(action, "action")) + (inner.isEmpty() ? "" : "," + inner) + "}");
-        }
-
-        // ── typed helpers: each is one {@link #act} with the action's wire arguments ──
-
-        /**
-         * The page as an accessibility tree with refs: {@code {tab, url, title, tree, refs, truncated,
-         * next_offset?, challenge?, hint?}}. {@code scope} (a ref or text) narrows it; {@code offset}
-         * (lines) pages on from {@code next_offset}; {@code challenge} says why the page looks like a
-         * captcha, which only a person may go on from (see {@link #askHuman}).
-         */
-        public String snapshot(BrowserSnapshot p) throws IOException, InterruptedException {
-            return run(p.sandbox, "snapshot", new Json().str("tab", p.tab).str("scope", p.scope)
-                .num("max_chars", p.maxChars).bool("interactive_only", p.interactiveOnly).num("offset", p.offset));
-        }
-
-        /** Answers what the click changed: {@code {url?, navigated?, opened_tab?, dialog?, message?}}. */
-        public String click(BrowserClick p) throws IOException, InterruptedException {
-            return run(p.sandbox, "click", Target.flat(new Json(), p.target).str("button", p.button)
-                .num("count", p.count).raw("modifiers", p.modifiers == null ? null : strings(p.modifiers)));
-        }
-
-        public String dblclick(BrowserClick p) throws IOException, InterruptedException {
-            return run(p.sandbox, "dblclick", Target.flat(new Json(), p.target).str("button", p.button)
-                .raw("modifiers", p.modifiers == null ? null : strings(p.modifiers)));
-        }
-
-        /** Drag {@code target} onto {@code to} (a target) or the point {@code toX}/{@code toY}. */
-        public String drag(BrowserDrag p) throws IOException, InterruptedException {
-            Json j = Target.flat(new Json(), p.target);
-            if (p.to != null) j.raw("to", p.to.into(new Json()).toString());
-            return run(p.sandbox, "drag", j.dbl("to_x", p.toX).dbl("to_y", p.toY));
-        }
-
-        public String hover(BrowserOn p) throws IOException, InterruptedException {
-            return run(p.sandbox, "hover", Target.flat(new Json(), p.target));
-        }
-
-        public String focus(BrowserOn p) throws IOException, InterruptedException {
-            return run(p.sandbox, "focus", Target.flat(new Json(), p.target));
-        }
-
-        /** Type {@code value} into the target; {@code submit} presses Enter after. */
-        public String type(BrowserType p) throws IOException, InterruptedException {
-            return run(p.sandbox, "type", Target.flat(new Json(), p.target).str("value", need(p.value, "value"))
-                .bool("submit", p.submit));
-        }
-
-        public String select(BrowserType p) throws IOException, InterruptedException {
-            return run(p.sandbox, "select", Target.flat(new Json(), p.target).str("value", need(p.value, "value")));
-        }
-
-        /** Put a file into a file input: {@code path} in the sandbox's files area, or {@code name} with {@code contentB64}. */
-        public String upload(BrowserUpload p) throws IOException, InterruptedException {
-            return run(p.sandbox, "upload", Target.flat(new Json(), p.target).str("path", p.path)
-                .str("name", p.name).str("content_b64", p.contentB64));
-        }
-
-        /** No target: the page; a target alone: into view; {@code direction} with {@code amount} (CSS px) wheels there. */
-        public String scroll(BrowserScroll p) throws IOException, InterruptedException {
-            return run(p.sandbox, "scroll", Target.flat(new Json(), p.target).str("direction", p.direction)
-                .dbl("amount", p.amount));
-        }
-
-        /** {@code innerText} of the target, the page, or a downloaded {@code file}: {@code {text, chars, truncated}}. */
-        public String readText(BrowserReadText p) throws IOException, InterruptedException {
-            return run(p.sandbox, "read_text", Target.flat(new Json(), p.target).num("max_chars", p.maxChars)
-                .str("file", p.file));
-        }
-
-        /** Wait for one of {@code text}, {@code selector}, {@code url} (contains), {@code ref} or {@code idle}; {@code gone} waits for it to go away. */
-        public String waitFor(BrowserWaitFor p) throws IOException, InterruptedException {
-            return run(p.sandbox, "wait_for", new Json().str("text", p.text).str("selector", p.selector)
-                .str("url", p.url).str("ref", p.ref).bool("idle", p.idle).bool("gone", p.gone)
-                .num("timeout_ms", p.timeoutMs).str("tab", p.tab));
-        }
-
-        /** Answer the tab's open JS dialog. */
-        public String dialog(BrowserDialog p) throws IOException, InterruptedException {
-            return run(p.sandbox, "dialog", new Json().bool("accept", need(p.accept, "accept"))
-                .str("prompt_text", p.promptText).str("tab", p.tab));
-        }
-
-        public String switchTab(String sandbox, String tab) throws IOException, InterruptedException {
-            return run(sandbox, "switch_tab", new Json().str("tab", need(tab, "tab")));
-        }
-
-        /** Play, pause, seek (to {@code time} seconds), mute or unmute a video or audio element. */
-        public String media(BrowserMedia p) throws IOException, InterruptedException {
-            return run(p.sandbox, "media", Target.flat(new Json(), need(p.target, "target"))
-                .str("op", need(p.op, "op")).dbl("time", p.time));
-        }
-
-        /** Finished downloads and those still running: {@code {files, in_progress}}. */
-        public String downloads(String sandbox) throws IOException, InterruptedException {
-            return run(sandbox, "downloads", new Json());
-        }
-
-        /**
-         * Ask a person to take over (a captcha, a login) and wait until they hand back or
-         * {@code waitSecs} runs out. The service holds each call up to 50 s and answers
-         * {@code waiting}; this calls again (the same ask) until the state is not {@code waiting}.
-         * Answers {@code {state, handedBack, controller, remaining_secs?, hint?}}.
-         */
-        public String askHuman(BrowserAskHuman p) throws IOException, InterruptedException {
-            String body = new Json().str("action", "ask_human").str("reason", need(p.reason, "reason"))
-                .num("wait_secs", p.waitSecs).toString();
-            while (true) {
-                String r = exchange("POST", path(p.sandbox, "/actions"), body, "application/json",
-                    Duration.ofSeconds(70)).body();
-                if (!"waiting".equals(text(JsonReader.parsed(r).get("state")))) return r;
-            }
-        }
-
-        private String run(String sandbox, String action, Json args) throws IOException, InterruptedException {
-            return act(need(sandbox, "sandbox"), action, args.toString());
-        }
-
-        /** "take": a person takes control from the agent; "release" hands it back. */
-        public String control(String sandbox, String action) throws IOException, InterruptedException {
-            return api("POST", path(sandbox, "/control"), obj("action", need(action, "action")));
-        }
-
-        private String path(String sandbox, String tail) {
-            return at("/v1/browser-sandboxes/", need(sandbox, "sandbox"), tail);
-        }
-    }
-
-    public static final class CreateBrowserSandbox {
-        private String sandbox, locale, timezone;
-        private Long sizeGb, width, height, tabs, memoryMb, idleStopMinutes;
-        private Boolean running;
-
-        public CreateBrowserSandbox sandbox(String v) { sandbox = v; return this; }
-        public CreateBrowserSandbox sizeGb(long v) { sizeGb = v; return this; }
-        public CreateBrowserSandbox locale(String v) { locale = v; return this; }
-        public CreateBrowserSandbox timezone(String v) { timezone = v; return this; }
-        public CreateBrowserSandbox viewport(long w, long h) { width = w; height = h; return this; }
-        public CreateBrowserSandbox tabs(long v) { tabs = v; return this; }
-        public CreateBrowserSandbox memoryMb(long v) { memoryMb = v; return this; }
-        public CreateBrowserSandbox running(boolean v) { running = v; return this; }
-        /** 0..=1440, 0 never; unset is 30. */
-        public CreateBrowserSandbox idleStopMinutes(long v) { idleStopMinutes = v; return this; }
-    }
-
     /** Where a browser action acts: a ref from the latest snapshot, visible text, or a viewport point; plus an optional tab. */
     public static final class Target {
         private String ref, text, tab;
@@ -2268,11 +2198,11 @@ public class Kloudlite {
     }
 
     public static final class BrowserSnapshot {
-        private String sandbox, tab, scope;
+        private String box, tab, scope;
         private Long maxChars, offset;
         private Boolean interactiveOnly;
 
-        public BrowserSnapshot sandbox(String v) { sandbox = v; return this; }
+        public BrowserSnapshot box(String v) { box = v; return this; }
         public BrowserSnapshot tab(String v) { tab = v; return this; }
         public BrowserSnapshot scope(String v) { scope = v; return this; }
         public BrowserSnapshot maxChars(long v) { maxChars = v; return this; }
@@ -2280,14 +2210,14 @@ public class Kloudlite {
         public BrowserSnapshot offset(long v) { offset = v; return this; }
     }
 
-    /** {@link BrowserSandboxes#click} and {@link BrowserSandboxes#dblclick} (which ignores {@code count}). */
+    /** {@link Boxes#browserClick} and {@link Boxes#browserDblclick} (which ignores {@code count}). */
     public static final class BrowserClick {
-        private String sandbox, button;
+        private String box, button;
         private Target target;
         private Long count;
         private List<String> modifiers;
 
-        public BrowserClick sandbox(String v) { sandbox = v; return this; }
+        public BrowserClick box(String v) { box = v; return this; }
         public BrowserClick target(Target v) { target = need(v, "target"); return this; }
         /** left, right or middle. */
         public BrowserClick button(String v) { button = v; return this; }
@@ -2297,32 +2227,32 @@ public class Kloudlite {
     }
 
     public static final class BrowserDrag {
-        private String sandbox;
+        private String box;
         private Target target, to;
         private Double toX, toY;
 
-        public BrowserDrag sandbox(String v) { sandbox = v; return this; }
+        public BrowserDrag box(String v) { box = v; return this; }
         public BrowserDrag target(Target v) { target = need(v, "target"); return this; }
         public BrowserDrag to(Target v) { to = v; return this; }
         public BrowserDrag to(double x, double y) { toX = x; toY = y; return this; }
     }
 
-    /** {@link BrowserSandboxes#hover} and {@link BrowserSandboxes#focus}. */
+    /** {@link Boxes#browserHover} and {@link Boxes#browserFocus}. */
     public static final class BrowserOn {
-        private String sandbox;
+        private String box;
         private Target target;
 
-        public BrowserOn sandbox(String v) { sandbox = v; return this; }
+        public BrowserOn box(String v) { box = v; return this; }
         public BrowserOn target(Target v) { target = need(v, "target"); return this; }
     }
 
-    /** {@link BrowserSandboxes#type} and {@link BrowserSandboxes#select} (which ignores {@code submit}). */
+    /** {@link Boxes#browserType} and {@link Boxes#browserSelect} (which ignores {@code submit}). */
     public static final class BrowserType {
-        private String sandbox, value;
+        private String box, value;
         private Target target;
         private Boolean submit;
 
-        public BrowserType sandbox(String v) { sandbox = v; return this; }
+        public BrowserType box(String v) { box = v; return this; }
         public BrowserType target(Target v) { target = need(v, "target"); return this; }
         public BrowserType value(String v) { value = v; return this; }
         /** Press Enter after typing. */
@@ -2330,10 +2260,10 @@ public class Kloudlite {
     }
 
     public static final class BrowserUpload {
-        private String sandbox, path, name, contentB64;
+        private String box, path, name, contentB64;
         private Target target;
 
-        public BrowserUpload sandbox(String v) { sandbox = v; return this; }
+        public BrowserUpload box(String v) { box = v; return this; }
         public BrowserUpload target(Target v) { target = need(v, "target"); return this; }
         public BrowserUpload path(String v) { path = v; return this; }
         public BrowserUpload name(String v) { name = v; return this; }
@@ -2341,11 +2271,11 @@ public class Kloudlite {
     }
 
     public static final class BrowserScroll {
-        private String sandbox, direction;
+        private String box, direction;
         private Target target;
         private Double amount;
 
-        public BrowserScroll sandbox(String v) { sandbox = v; return this; }
+        public BrowserScroll box(String v) { box = v; return this; }
         public BrowserScroll target(Target v) { target = v; return this; }
         /** up, down, left or right. */
         public BrowserScroll direction(String v) { direction = v; return this; }
@@ -2353,22 +2283,22 @@ public class Kloudlite {
     }
 
     public static final class BrowserReadText {
-        private String sandbox, file;
+        private String box, file;
         private Target target;
         private Long maxChars;
 
-        public BrowserReadText sandbox(String v) { sandbox = v; return this; }
+        public BrowserReadText box(String v) { box = v; return this; }
         public BrowserReadText target(Target v) { target = v; return this; }
         public BrowserReadText maxChars(long v) { maxChars = v; return this; }
         public BrowserReadText file(String v) { file = v; return this; }
     }
 
     public static final class BrowserWaitFor {
-        private String sandbox, text, selector, url, ref, tab;
+        private String box, text, selector, url, ref, tab;
         private Boolean idle, gone;
         private Long timeoutMs;
 
-        public BrowserWaitFor sandbox(String v) { sandbox = v; return this; }
+        public BrowserWaitFor box(String v) { box = v; return this; }
         public BrowserWaitFor text(String v) { text = v; return this; }
         public BrowserWaitFor selector(String v) { selector = v; return this; }
         public BrowserWaitFor url(String v) { url = v; return this; }
@@ -2380,21 +2310,21 @@ public class Kloudlite {
     }
 
     public static final class BrowserDialog {
-        private String sandbox, promptText, tab;
+        private String box, promptText, tab;
         private Boolean accept;
 
-        public BrowserDialog sandbox(String v) { sandbox = v; return this; }
+        public BrowserDialog box(String v) { box = v; return this; }
         public BrowserDialog accept(boolean v) { accept = v; return this; }
         public BrowserDialog promptText(String v) { promptText = v; return this; }
         public BrowserDialog tab(String v) { tab = v; return this; }
     }
 
     public static final class BrowserMedia {
-        private String sandbox, op;
+        private String box, op;
         private Target target;
         private Double time;
 
-        public BrowserMedia sandbox(String v) { sandbox = v; return this; }
+        public BrowserMedia box(String v) { box = v; return this; }
         public BrowserMedia target(Target v) { target = v; return this; }
         /** play, pause, seek, mute or unmute. */
         public BrowserMedia op(String v) { op = v; return this; }
@@ -2402,10 +2332,10 @@ public class Kloudlite {
     }
 
     public static final class BrowserAskHuman {
-        private String sandbox, reason;
+        private String box, reason;
         private Long waitSecs;
 
-        public BrowserAskHuman sandbox(String v) { sandbox = v; return this; }
+        public BrowserAskHuman box(String v) { box = v; return this; }
         public BrowserAskHuman reason(String v) { reason = v; return this; }
         public BrowserAskHuman waitSecs(long v) { waitSecs = v; return this; }
     }

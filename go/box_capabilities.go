@@ -97,7 +97,7 @@ func (s *Boxes) BrowserStart(box string) (any, error) {
 
 func (s *Boxes) BrowserStop(box string) (any, error) { return s.any("POST", box, "/browser/stop", nil) }
 
-// BrowserAction runs one action of the browser tool, as BrowserSandboxes.Act.
+// BrowserAction runs one action of the browser tool.
 func (s *Boxes) BrowserAction(box, action string, args map[string]any) (any, error) {
 	return s.any("POST", box, "/browser/actions", kv(args, "action", action))
 }
@@ -266,7 +266,7 @@ func (s *Boxes) GitPush(box, repo string, opt map[string]any) (any, error) {
 	return s.work("write", box, "POST", "/git/push", kv(opt, "repo", repo), "")
 }
 
-// AskQuestion asks the person a question; kind is approve, choice, text or
+// AskQuestion asks the person a question; kind is approve, choose, text or
 // secret; opt: options. Answering is the console's alone. 201 with the id.
 func (s *Boxes) AskQuestion(box, kind, question string, opt map[string]any) (any, error) {
 	return s.any("POST", box, "/ask", kv(opt, "kind", kind, "question", question))

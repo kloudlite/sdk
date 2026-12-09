@@ -86,20 +86,27 @@ test("lifecycle routes and a coded refusal carry code and hint", async () => {
 
 test("browser targets flatten, type sends value, and a server hint wins", async () => {
   const f = await fake((s) => (s.body?.action === "click" ? [400, { code: "AMBIGUOUS", message: "3 match", hint: "add nth" }] : [200, { ok: true }]));
-  await f.kl.browserSandboxes.type({ sandbox: "b", target: { text: "Message", nth: 1 }, value: "hi" });
+  await f.kl.boxes.browserType({ box: "b", target: { text: "Message", nth: 1 }, value: "hi" });
   assert.deepEqual(f.seen[0].body, { text: "Message", nth: 1, value: "hi", action: "type" });
-  await f.kl.browserSandboxes.snapshot({ sandbox: "b", maxChars: 2000, interactiveOnly: true, offset: 40 });
+  await f.kl.boxes.browserSnapshot({ box: "b", maxChars: 2000, interactiveOnly: true, offset: 40 });
   assert.deepEqual(f.seen[1].body, { max_chars: 2000, interactive_only: true, offset: 40, action: "snapshot" });
-  const err = await f.kl.browserSandboxes.click({ sandbox: "b", target: { x: 1, y: 2 } }).catch((e) => e);
+  const err = await f.kl.boxes.browserClick({ box: "b", target: { x: 1, y: 2 } }).catch((e) => e);
   assert.equal(err.code, "AMBIGUOUS");
   assert.equal(err.hint, "add nth");
+  assert.equal(f.seen[2].path, "/v1/boxes/b/browser/actions");
+  await f.kl.boxes.browserNavigate({ box: "b", url: "https://example.com" });
+  assert.deepEqual(f.seen[3].body, { url: "https://example.com", action: "navigate" });
+  await f.kl.boxes.browserDoor({ box: "b", mode: "view" });
+  assert.deepEqual([f.seen[4].path, f.seen[4].body], ["/v1/boxes/b/browser/door", { mode: "view" }]);
+  await f.kl.boxes.browserControl({ box: "b", action: "take" });
+  assert.deepEqual([f.seen[5].path, f.seen[5].body], ["/v1/boxes/b/browser/control", { action: "take" }]);
   f.close();
 });
 
 test("askHuman calls again while the state is waiting", async () => {
   let n = 0;
   const f = await fake(() => [200, ++n < 3 ? { state: "waiting", handedBack: false, remaining_secs: 10 } : { state: "handed_back", handedBack: true, controller: "agent" }]);
-  const r = await f.kl.browserSandboxes.askHuman({ sandbox: "b", reason: "captcha", waitSecs: 300 });
+  const r = await f.kl.boxes.browserAskHuman({ box: "b", reason: "captcha", waitSecs: 300 });
   assert.equal(r.state, "handed_back");
   assert.equal(f.seen.length, 3);
   assert.deepEqual(f.seen[0].body, { action: "ask_human", reason: "captcha", wait_secs: 300 });
@@ -116,9 +123,9 @@ test("boxes routes and no snapshots", async () => {
   assert.deepEqual([f.seen[2].method, f.seen[2].path], ["DELETE", "/v1/boxes/notes/capabilities/code"]);
   await f.kl.toolBoxes.control({ box: "cad", action: "take" });
   assert.deepEqual([f.seen[3].path, f.seen[3].body], ["/v1/tool-boxes/cad/control", { action: "take" }]);
+  assert.equal("browserSandboxes" in f.kl, false);
   for (const gone of ["snapshots", "takeSnapshot", "restore", "clone"]) {
     assert.equal(gone in f.kl.boxes, false);
-    assert.equal(gone in f.kl.browserSandboxes, false);
   }
   f.close();
 });

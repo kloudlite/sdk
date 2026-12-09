@@ -84,9 +84,9 @@ class KloudliteTest < Minitest::Test
     assert_equal ["DELETE", "/v1/boxes/notes/capabilities/code"], [f.seen[2][:method], f.seen[2][:path].split("?").first]
     @kl.tool_boxes.control(box: "cad", action: "take")
     assert_equal ["/v1/tool-boxes/cad/control", { "action" => "take" }], [f.seen[3][:path].split("?").first, f.seen[3][:body]]
+    refute_respond_to @kl, :browser_sandboxes
     %i[snapshots take_snapshot restore].each do |gone|
       refute_respond_to @kl.boxes, gone
-      refute_respond_to @kl.browser_sandboxes, gone
     end
   end
 
@@ -130,19 +130,26 @@ class KloudliteTest < Minitest::Test
 
   def test_browser_targets_flatten_type_sends_value_and_a_server_hint_wins
     f = fake { |s| s[:body]["action"] == "click" ? [400, { code: "AMBIGUOUS", message: "3 match", hint: "add nth" }] : [200, { ok: true }] }
-    @kl.browser_sandboxes.type(sandbox: "b", target: { text: "Message", nth: 1 }, value: "hi")
+    @kl.boxes.browser_type(box: "b", target: { text: "Message", nth: 1 }, value: "hi")
     assert_equal({ "text" => "Message", "nth" => 1, "value" => "hi", "action" => "type" }, f.seen[0][:body])
-    @kl.browser_sandboxes.snapshot(sandbox: "b", max_chars: 2000, interactive_only: true, offset: 40)
+    @kl.boxes.browser_snapshot(box: "b", max_chars: 2000, interactive_only: true, offset: 40)
     assert_equal({ "max_chars" => 2000, "interactive_only" => true, "offset" => 40, "action" => "snapshot" }, f.seen[1][:body])
-    err = assert_raises(Kloudlite::ApiError) { @kl.browser_sandboxes.click(sandbox: "b", target: { x: 1, y: 2 }) }
+    err = assert_raises(Kloudlite::ApiError) { @kl.boxes.browser_click(box: "b", target: { x: 1, y: 2 }) }
     assert_equal "AMBIGUOUS", err.code
     assert_equal "add nth", err.hint
+    assert_equal "/v1/boxes/b/browser/actions", f.seen[2][:path].split("?").first
+    @kl.boxes.browser_navigate(box: "b", url: "https://example.com")
+    assert_equal({ "url" => "https://example.com", "action" => "navigate" }, f.seen[3][:body])
+    @kl.boxes.browser_door(box: "b", mode: "view")
+    assert_equal ["/v1/boxes/b/browser/door", { "mode" => "view" }], [f.seen[4][:path].split("?").first, f.seen[4][:body]]
+    @kl.boxes.browser_control(box: "b", action: "take")
+    assert_equal ["/v1/boxes/b/browser/control", { "action" => "take" }], [f.seen[5][:path].split("?").first, f.seen[5][:body]]
   end
 
   def test_ask_human_calls_again_while_the_state_is_waiting
     n = 0
     f = fake { [200, (n += 1) < 3 ? { state: "waiting", handedBack: false, remaining_secs: 10 } : { state: "handed_back", handedBack: true, controller: "agent" }] }
-    r = @kl.browser_sandboxes.ask_human(sandbox: "b", reason: "captcha", wait_secs: 300)
+    r = @kl.boxes.browser_ask_human(box: "b", reason: "captcha", wait_secs: 300)
     assert_equal "handed_back", r["state"]
     assert_equal 3, f.seen.length
     assert_equal({ "action" => "ask_human", "reason" => "captcha", "wait_secs" => 300 }, f.seen[0][:body])

@@ -133,7 +133,7 @@ var e *kloudlite.ApiError
 if errors.As(err, &e) && e.Code == "RUNNING_LIMIT" { fmt.Println(e.Hint) }
 ```
 
-Browser sandboxes have typed helpers too (`Snapshot`, `Click`, `Type`, `WaitFor`, `AskHuman`, ...); a `Target` is a `Ref`, `Text` or `Point`.
+A box's browser has typed helpers too (`b.BrowserNavigate`, `b.BrowserSnapshot`, `b.BrowserClick`, `b.BrowserType`, `b.BrowserWaitFor`, `b.BrowserAskHuman`, ...); a `Target` is a `Ref`, `Text` or `Point`.
 
 ## License
 

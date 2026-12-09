@@ -164,18 +164,27 @@ func TestBrowserTargetsFlattenAndServerHintWins(t *testing.T) {
 		}
 		return 200, map[string]any{"ok": true}
 	})
-	b := kl.BrowserSandboxes
-	b.Type(BrowserType{Sandbox: "b", Target: Target{Text: "Message", Nth: Ptr(int64(1))}, Value: "hi"})
+	b := kl.Boxes
+	b.BrowserType(BrowserType{Box: "b", Target: Target{Text: "Message", Nth: Ptr(int64(1))}, Value: "hi"})
 	eq(t, log()[0].Body, map[string]any{"text": "Message", "nth": float64(1), "value": "hi", "action": "type"})
-	b.Snapshot(BrowserSnapshot{Sandbox: "b", MaxChars: 2000, InteractiveOnly: true, Offset: 40})
+	b.BrowserSnapshot(BrowserSnapshot{Box: "b", MaxChars: 2000, InteractiveOnly: true, Offset: 40})
 	eq(t, log()[1].Body, map[string]any{"max_chars": float64(2000), "interactive_only": true, "offset": float64(40), "action": "snapshot"})
-	_, err := b.Click(BrowserClick{Sandbox: "b", Target: Target{Point: &Point{1, 2}}})
+	_, err := b.BrowserClick(BrowserClick{Box: "b", Target: Target{Point: &Point{1, 2}}})
 	var ae *ApiError
 	if !errors.As(err, &ae) {
 		t.Fatalf("want ApiError, got %v", err)
 	}
 	eq(t, ae.Code, "AMBIGUOUS")
 	eq(t, ae.Hint, "add nth")
+	eq(t, log()[2].Path, "/v1/boxes/b/browser/actions")
+	b.BrowserNavigate("b", "https://example.com", "")
+	eq(t, log()[3].Body, map[string]any{"url": "https://example.com", "action": "navigate"})
+	b.BrowserDoor("b", "view")
+	eq(t, log()[4].Path, "/v1/boxes/b/browser/door")
+	eq(t, log()[4].Body, map[string]any{"mode": "view"})
+	b.BrowserControl("b", "take")
+	eq(t, log()[5].Path, "/v1/boxes/b/browser/control")
+	eq(t, log()[5].Body, map[string]any{"action": "take"})
 }
 
 func TestAskHumanCallsAgainWhileWaiting(t *testing.T) {
@@ -186,7 +195,7 @@ func TestAskHumanCallsAgainWhileWaiting(t *testing.T) {
 		}
 		return 200, map[string]any{"state": "handed_back", "handedBack": true, "controller": "agent"}
 	})
-	r, err := kl.BrowserSandboxes.AskHuman(AskHuman{Sandbox: "b", Reason: "captcha", WaitSecs: 300})
+	r, err := kl.Boxes.BrowserAskHuman(AskHuman{Box: "b", Reason: "captcha", WaitSecs: 300})
 	if err != nil {
 		t.Fatal(err)
 	}

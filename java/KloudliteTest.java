@@ -131,18 +131,27 @@ public class KloudliteTest {
     static void browserTargetsFlattenAndAServerHintWins() throws Exception {
         try (Fake f = new Fake(s -> s.raw().contains("\"click\"")
                 ? new String[] {"400", "{\"code\":\"AMBIGUOUS\",\"message\":\"3 match\",\"hint\":\"add nth\"}"} : ok("{\"ok\":true}"))) {
-            Kloudlite.BrowserSandboxes b = f.kl.browserSandboxes();
-            b.type(new Kloudlite.BrowserType().sandbox("b").target(Kloudlite.Target.byText("Message").nth(1)).value("hi"));
+            Kloudlite.Boxes b = f.kl.boxes();
+            b.browserType(new Kloudlite.BrowserType().box("b").target(Kloudlite.Target.byText("Message").nth(1)).value("hi"));
             eq(Map.of("text", "Message", "nth", 1L, "value", "hi", "action", "type"), f.seen.get(0).body());
-            b.snapshot(new Kloudlite.BrowserSnapshot().sandbox("b").maxChars(2000).interactiveOnly(true).offset(40));
+            b.browserSnapshot(new Kloudlite.BrowserSnapshot().box("b").maxChars(2000).interactiveOnly(true).offset(40));
             eq(Map.of("max_chars", 2000L, "interactive_only", true, "offset", 40L, "action", "snapshot"), f.seen.get(1).body());
             try {
-                b.click(new Kloudlite.BrowserClick().sandbox("b").target(Kloudlite.Target.at(1, 2)));
+                b.browserClick(new Kloudlite.BrowserClick().box("b").target(Kloudlite.Target.at(1, 2)));
                 throw new AssertionError("expected ApiException");
             } catch (Kloudlite.ApiException e) {
                 eq("AMBIGUOUS", e.code);
                 eq("add nth", e.hint);
             }
+            eq("/v1/boxes/b/browser/actions", f.seen.get(2).path());
+            b.browserNavigate("b", "https://example.com", null);
+            eq(Map.of("action", "navigate", "url", "https://example.com"), f.seen.get(3).body());
+            b.browserDoor("b", "view");
+            eq("/v1/boxes/b/browser/door", f.seen.get(4).path());
+            eq(Map.of("mode", "view"), f.seen.get(4).body());
+            b.browserControl("b", "take");
+            eq("/v1/boxes/b/browser/control", f.seen.get(5).path());
+            eq(Map.of("action", "take"), f.seen.get(5).body());
         }
     }
 
@@ -150,7 +159,7 @@ public class KloudliteTest {
         int[] n = {0};
         try (Fake f = new Fake(s -> ok(++n[0] < 3 ? "{\"state\":\"waiting\",\"handedBack\":false,\"remaining_secs\":10}"
                 : "{\"state\":\"handed_back\",\"handedBack\":true,\"controller\":\"agent\"}"))) {
-            String r = f.kl.browserSandboxes().askHuman(new Kloudlite.BrowserAskHuman().sandbox("b").reason("captcha").waitSecs(300));
+            String r = f.kl.boxes().browserAskHuman(new Kloudlite.BrowserAskHuman().box("b").reason("captcha").waitSecs(300));
             eq("handed_back", json(r).get("state"));
             eq(3, f.seen.size());
             eq(Map.of("action", "ask_human", "reason", "captcha", "wait_secs", 300L), f.seen.get(0).body());
@@ -170,7 +179,7 @@ public class KloudliteTest {
             f.kl.toolBoxes().control("cad", "take");
             eq("/v1/tool-boxes/cad/control", f.seen.get(3).path());
             eq(Map.of("action", "take"), f.seen.get(3).body());
-            for (Class<?> c : new Class<?>[] {Kloudlite.Boxes.class, Kloudlite.BrowserSandboxes.class})
+            for (Class<?> c : new Class<?>[] {Kloudlite.Boxes.class})
                 for (java.lang.reflect.Method m : c.getDeclaredMethods())
                     if (List.of("snapshots", "takeSnapshot", "restore", "clone").contains(m.getName()))
                         throw new AssertionError(c.getSimpleName() + " still has " + m.getName());

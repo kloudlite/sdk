@@ -1,6 +1,6 @@
 Gem::Specification.new do |s|
   s.name = "kloudlite-sdk"
-  s.version = "0.9.0"
+  s.version = "0.9.1"
   s.summary = "Kloudlite SDK for Ruby"
   s.authors = ["Kloudlite"]
   s.license = "Apache-2.0"

@@ -43,7 +43,7 @@ import uuid
 
 __all__ = ["Kloudlite", "ApiError", "CapsuleTerminated", "ERROR_HINTS"]
 
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 USER_AGENT = f"kloudlite-sdk-python/{VERSION}"
 NO_LOGIN = "no Kode login: pass token=, set KODE_TOKEN, or run kode login"
 EXPIRED = "the Kode login has expired: run kode login"
@@ -150,7 +150,6 @@ class Kloudlite:
         self.pipelines = Pipelines(self)
         self.boxes = Boxes(self)
         self.mcp_servers = McpServers(self)
-        self.browser_sandboxes = BrowserSandboxes(self)
         self.tool_boxes = ToolBoxes(self)
 
     def quota(self, *, owner: str | None = None):
@@ -951,8 +950,125 @@ class Boxes:
         return self._at("POST", box, "/browser/stop")
 
     def browser_action(self, *, box: str, action: str, **args):
-        """One action of the ``browser`` tool, as :meth:`BrowserSandboxes.act`."""
+        """One action of the ``browser`` tool, e.g. ``browser_action(box=b, action="navigate", url=u)``;
+        every other keyword is that action's own argument."""
         return self._at("POST", box, "/browser/actions", body=_drop({"action": action, **args}))
+
+    # ── typed helpers over browser_action ──────────────────────────────────
+    # A ``target`` is a dict: {"ref"} | {"text", "nth"?, "exact"?} | {"x", "y"}, plus an optional "tab";
+    # it is flattened into the action's arguments.
+
+    def browser_snapshot(self, *, box: str, tab: str | None = None, scope: str | None = None,
+                         max_chars: int | None = None, interactive_only: bool | None = None,
+                         offset: int | None = None):
+        """The page as an accessibility tree with refs: ``{tab, url, title, tree, refs, truncated,
+        next_offset?, challenge?, hint?}``. ``scope`` (a ref or text) narrows it; ``offset`` (lines)
+        pages on from ``next_offset``; ``challenge`` means a captcha: see :meth:`browser_ask_human`."""
+        return self.browser_action(box=box, action="snapshot", tab=tab, scope=scope, max_chars=max_chars,
+                        interactive_only=interactive_only, offset=offset)
+
+    def browser_click(self, *, box: str, target: dict, button: str | None = None,
+                      count: int | None = None, modifiers: list | None = None):
+        """``{url?, navigated?, opened_tab?, dialog?, message?}``: what the click changed."""
+        return self.browser_action(box=box, action="click", **target, button=button, count=count,
+                        modifiers=modifiers)
+
+    def browser_dblclick(self, *, box: str, target: dict, button: str | None = None,
+                         modifiers: list | None = None):
+        return self.browser_action(box=box, action="dblclick", **target, button=button, modifiers=modifiers)
+
+    def browser_drag(self, *, box: str, target: dict, to: dict | None = None,
+                     to_x: int | None = None, to_y: int | None = None):
+        """Drag ``target`` onto ``to`` (a target) or the point ``to_x``/``to_y``."""
+        return self.browser_action(box=box, action="drag", **target, to=to, to_x=to_x, to_y=to_y)
+
+    def browser_hover(self, *, box: str, target: dict):
+        return self.browser_action(box=box, action="hover", **target)
+
+    def browser_focus(self, *, box: str, target: dict):
+        return self.browser_action(box=box, action="focus", **target)
+
+    def browser_type(self, *, box: str, target: dict, value: str, submit: bool | None = None):
+        """Type ``value`` into ``target``; ``submit`` presses Enter after."""
+        return self.browser_action(box=box, action="type", **target, value=value, submit=submit)
+
+    def browser_select(self, *, box: str, target: dict, value: str):
+        return self.browser_action(box=box, action="select", **target, value=value)
+
+    def browser_upload(self, *, box: str, target: dict, path: str | None = None,
+                       name: str | None = None, content_b64: str | None = None):
+        """Put a file into a file input: ``path`` in the box's files, or ``name`` with ``content_b64``."""
+        return self.browser_action(box=box, action="upload", **target, path=path, name=name,
+                        content_b64=content_b64)
+
+    def browser_scroll(self, *, box: str, target: dict | None = None, direction: str | None = None,
+                       amount: int | None = None):
+        """No target: the page; a target alone: into view; ``direction`` with ``amount`` (CSS px) wheels."""
+        return self.browser_action(box=box, action="scroll", **(target or {}), direction=direction,
+                        amount=amount)
+
+    def browser_read_text(self, *, box: str, target: dict | None = None, max_chars: int | None = None,
+                          file: str | None = None):
+        """``{text, chars, truncated}``: ``innerText`` of ``target``, the page, or a downloaded ``file``."""
+        return self.browser_action(box=box, action="read_text", **(target or {}), max_chars=max_chars,
+                        file=file)
+
+    def browser_wait_for(self, *, box: str, text: str | None = None, selector: str | None = None,
+                         url: str | None = None, ref: str | None = None, idle: bool | None = None,
+                         gone: bool | None = None, timeout_ms: int | None = None, tab: str | None = None):
+        """Wait for one of ``text``, ``selector``, ``url`` (contains), ``ref`` or ``idle``; ``gone`` waits for it to go away."""
+        return self.browser_action(box=box, action="wait_for", text=text, selector=selector, url=url,
+                        ref=ref, idle=idle, gone=gone, timeout_ms=timeout_ms, tab=tab)
+
+    def browser_dialog(self, *, box: str, accept: bool, prompt_text: str | None = None,
+                       tab: str | None = None):
+        """Answer the tab's open JS dialog."""
+        return self.browser_action(box=box, action="dialog", accept=accept, prompt_text=prompt_text, tab=tab)
+
+    def browser_switch_tab(self, *, box: str, tab: str):
+        return self.browser_action(box=box, action="switch_tab", tab=tab)
+
+    def browser_media(self, *, box: str, target: dict, op: str, time: float | None = None):
+        """``op``: play, pause, seek (to ``time`` seconds), mute or unmute a video or audio element."""
+        return self.browser_action(box=box, action="media", **target, op=op, time=time)
+
+    def browser_downloads(self, *, box: str):
+        """``{files, in_progress}``: finished downloads and those still running."""
+        return self.browser_action(box=box, action="downloads")
+
+    def browser_navigate(self, *, box: str, url: str, tab: str | None = None):
+        """Open ``url`` in the active tab (or ``tab``)."""
+        return self.browser_action(box=box, action="navigate", url=url, tab=tab)
+
+    def browser_screenshot(self, *, box: str, tab: str | None = None, full: bool | None = None,
+                           format: str | None = None):
+        """``{bytes, image: {mime, data_b64}}``; ``full`` is the whole page, ``format`` png or jpeg."""
+        return self.browser_action(box=box, action="screenshot", tab=tab, full=full, format=format)
+
+    def browser_tabs(self, *, box: str):
+        """The open tabs."""
+        return self.browser_action(box=box, action="tabs")
+
+    def browser_door(self, *, box: str, mode: str = "control"):
+        """``{url, token, expires_at}`` (the token lasts 10 minutes): ``control`` can send input, ``view`` only watches."""
+        return self._at("POST", box, "/browser/door", body={"mode": mode})
+
+    def browser_control(self, *, box: str, action: str):
+        """``"take"``: a person takes control from the agent; ``"release"`` hands it back."""
+        return self._at("POST", box, "/browser/control", body={"action": action})
+
+    def browser_ask_human(self, *, box: str, reason: str, wait_secs: int | None = None):
+        """Ask a person to take over (a captcha, a login) and wait until they hand back or
+        ``wait_secs`` runs out: ``{state, handedBack, controller, remaining_secs?, hint?}``. The
+        service holds each call up to 50 s and answers ``waiting``; this calls again until the
+        state is not ``waiting``."""
+        team, name = _owned(box)
+        while True:
+            r = self._c._request("POST", f"/v1/boxes/{_seg(name)}/browser/actions",
+                                 _drop({"action": "ask_human", "reason": reason, "wait_secs": wait_secs}),
+                                 {"owner": team}, timeout=ASK_HUMAN_CALL_S)[0]
+            if r.get("state") != "waiting":
+                return r
 
     def authenticator_add(self, *, box: str, uri: str, name: str | None = None):
         """Keep the TOTP secret of an ``otpauth://totp/`` URI; it never comes back out."""
@@ -1072,7 +1188,7 @@ class Boxes:
             "repo": repo, "branch": branch, "token": token, "user": git_user}))
 
     def ask_question(self, *, box: str, kind: str, question: str, options: list | None = None):
-        """Ask the person a question; ``kind`` is ``approve``, ``choice``, ``text`` or ``secret``.
+        """Ask the person a question; ``kind`` is ``approve``, ``choose``, ``text`` or ``secret``.
         Answering is the console's alone. 201 with the question's ``id``."""
         return self._at("POST", box, "/ask", body=_drop({"kind": kind, "question": question, "options": options}))
 
@@ -1246,160 +1362,6 @@ class McpServers:
 
 # One ask_human call is held up to 50 s by the service; the client waits past that.
 ASK_HUMAN_CALL_S = 70.0
-
-
-class BrowserSandboxes:
-    """Cloud Chromium browsers that keep cookies, storage, tabs and downloads, over
-    ``/v1/browser-sandboxes``. A sandbox is named ``"name"``, ``"team/name"`` or by its id."""
-
-    def __init__(self, client: Kloudlite):
-        self._c = client
-
-    def create(self, *, sandbox: str, size_gb: int, locale: str | None = None,
-               timezone: str | None = None, viewport: dict | None = None, tabs: int | None = None,
-               memory_mb: int | None = None, running: bool | None = None,
-               idle_stop_minutes: int | None = None):
-        """201; it starts running unless ``running`` is false. ``viewport`` is ``{"width", "height"}``."""
-        team, name = _owned(sandbox)
-        limits = _drop({"tabs": tabs, "memoryMb": memory_mb})
-        return self._c.request("POST", "/v1/browser-sandboxes", body=_drop({
-            "name": name, "team": team, "sizeGb": size_gb, "locale": locale, "timezone": timezone,
-            "viewport": viewport, "limits": limits or None, "running": running,
-            "idleStopMinutes": idle_stop_minutes}))
-
-    def list(self, *, team: str | None = None):
-        return self._c.request("GET", "/v1/browser-sandboxes", query={"team": team})
-
-    def get(self, *, sandbox: str):
-        return self._at("GET", sandbox)
-
-    def delete(self, *, sandbox: str):
-        """202; its state, downloads and snapshots go with it."""
-        return self._at("DELETE", sandbox)
-
-    def resize(self, *, sandbox: str, size_gb: int):
-        return self._at("PUT", sandbox, "/size", body={"sizeGb": size_gb})
-
-    def set_idle(self, *, sandbox: str, minutes: int):
-        """Minutes unused before a running browser stops itself (0..=1440, 0 never); from the next start."""
-        return self._at("PATCH", sandbox, body={"idleStopMinutes": minutes})
-
-    def start(self, *, sandbox: str):
-        """409 ``RUNNING_LIMIT`` past 3 running; 503 ``NO_CAPACITY`` means try again."""
-        return self._at("POST", sandbox, "/start")
-
-    def stop(self, *, sandbox: str):
-        """Saves the state and closes the browser."""
-        return self._at("POST", sandbox, "/stop")
-
-    def act(self, *, sandbox: str, action: str, **args):
-        """One action of the ``browser`` tool, e.g. ``act(sandbox=s, action="navigate", url=u)``;
-        every other keyword is that action's own argument."""
-        return self._at("POST", sandbox, "/actions", body=_drop({"action": action, **args}))
-
-    # ── typed helpers over act ─────────────────────────────────────────────
-    # A ``target`` is a dict: {"ref"} | {"text", "nth"?, "exact"?} | {"x", "y"}, plus an optional "tab";
-    # it is flattened into the action's arguments.
-
-    def snapshot(self, *, sandbox: str, tab: str | None = None, scope: str | None = None,
-                 max_chars: int | None = None, interactive_only: bool | None = None,
-                 offset: int | None = None):
-        """The page as an accessibility tree with refs: ``{tab, url, title, tree, refs, truncated,
-        next_offset?, challenge?, hint?}``. ``scope`` (a ref or text) narrows it; ``offset`` (lines)
-        pages on from ``next_offset``; ``challenge`` means a captcha: see :meth:`ask_human`."""
-        return self.act(sandbox=sandbox, action="snapshot", tab=tab, scope=scope, max_chars=max_chars,
-                        interactive_only=interactive_only, offset=offset)
-
-    def click(self, *, sandbox: str, target: dict, button: str | None = None,
-              count: int | None = None, modifiers: list | None = None):
-        """``{url?, navigated?, opened_tab?, dialog?, message?}``: what the click changed."""
-        return self.act(sandbox=sandbox, action="click", **target, button=button, count=count,
-                        modifiers=modifiers)
-
-    def dblclick(self, *, sandbox: str, target: dict, button: str | None = None,
-                 modifiers: list | None = None):
-        return self.act(sandbox=sandbox, action="dblclick", **target, button=button, modifiers=modifiers)
-
-    def drag(self, *, sandbox: str, target: dict, to: dict | None = None,
-             to_x: int | None = None, to_y: int | None = None):
-        """Drag ``target`` onto ``to`` (a target) or the point ``to_x``/``to_y``."""
-        return self.act(sandbox=sandbox, action="drag", **target, to=to, to_x=to_x, to_y=to_y)
-
-    def hover(self, *, sandbox: str, target: dict):
-        return self.act(sandbox=sandbox, action="hover", **target)
-
-    def focus(self, *, sandbox: str, target: dict):
-        return self.act(sandbox=sandbox, action="focus", **target)
-
-    def type(self, *, sandbox: str, target: dict, value: str, submit: bool | None = None):
-        """Type ``value`` into ``target``; ``submit`` presses Enter after."""
-        return self.act(sandbox=sandbox, action="type", **target, value=value, submit=submit)
-
-    def select(self, *, sandbox: str, target: dict, value: str):
-        return self.act(sandbox=sandbox, action="select", **target, value=value)
-
-    def upload(self, *, sandbox: str, target: dict, path: str | None = None,
-               name: str | None = None, content_b64: str | None = None):
-        """Put a file into a file input: ``path`` in the sandbox's files area, or ``name`` with ``content_b64``."""
-        return self.act(sandbox=sandbox, action="upload", **target, path=path, name=name,
-                        content_b64=content_b64)
-
-    def scroll(self, *, sandbox: str, target: dict | None = None, direction: str | None = None,
-               amount: int | None = None):
-        """No target: the page; a target alone: into view; ``direction`` with ``amount`` (CSS px) wheels."""
-        return self.act(sandbox=sandbox, action="scroll", **(target or {}), direction=direction,
-                        amount=amount)
-
-    def read_text(self, *, sandbox: str, target: dict | None = None, max_chars: int | None = None,
-                  file: str | None = None):
-        """``{text, chars, truncated}``: ``innerText`` of ``target``, the page, or a downloaded ``file``."""
-        return self.act(sandbox=sandbox, action="read_text", **(target or {}), max_chars=max_chars,
-                        file=file)
-
-    def wait_for(self, *, sandbox: str, text: str | None = None, selector: str | None = None,
-                 url: str | None = None, ref: str | None = None, idle: bool | None = None,
-                 gone: bool | None = None, timeout_ms: int | None = None, tab: str | None = None):
-        """Wait for one of ``text``, ``selector``, ``url`` (contains), ``ref`` or ``idle``; ``gone`` waits for it to go away."""
-        return self.act(sandbox=sandbox, action="wait_for", text=text, selector=selector, url=url,
-                        ref=ref, idle=idle, gone=gone, timeout_ms=timeout_ms, tab=tab)
-
-    def dialog(self, *, sandbox: str, accept: bool, prompt_text: str | None = None,
-               tab: str | None = None):
-        """Answer the tab's open JS dialog."""
-        return self.act(sandbox=sandbox, action="dialog", accept=accept, prompt_text=prompt_text, tab=tab)
-
-    def switch_tab(self, *, sandbox: str, tab: str):
-        return self.act(sandbox=sandbox, action="switch_tab", tab=tab)
-
-    def media(self, *, sandbox: str, target: dict, op: str, time: float | None = None):
-        """``op``: play, pause, seek (to ``time`` seconds), mute or unmute a video or audio element."""
-        return self.act(sandbox=sandbox, action="media", **target, op=op, time=time)
-
-    def downloads(self, *, sandbox: str):
-        """``{files, in_progress}``: finished downloads and those still running."""
-        return self.act(sandbox=sandbox, action="downloads")
-
-    def ask_human(self, *, sandbox: str, reason: str, wait_secs: int | None = None):
-        """Ask a person to take over (a captcha, a login) and wait until they hand back or
-        ``wait_secs`` runs out: ``{state, handedBack, controller, remaining_secs?, hint?}``. The
-        service holds each call up to 50 s and answers ``waiting``; this calls again until the
-        state is not ``waiting``."""
-        team, name = _owned(sandbox)
-        while True:
-            r = self._c._request("POST", f"/v1/browser-sandboxes/{_seg(name)}/actions",
-                                 _drop({"action": "ask_human", "reason": reason, "wait_secs": wait_secs}),
-                                 {"owner": team}, timeout=ASK_HUMAN_CALL_S)[0]
-            if r.get("state") != "waiting":
-                return r
-
-    def control(self, *, sandbox: str, action: str):
-        """``"take"``: a person takes control from the agent; ``"release"`` hands it back."""
-        return self._at("POST", sandbox, "/control", body={"action": action})
-
-    def _at(self, method: str, sandbox: str, tail: str = "", body=None):
-        team, name = _owned(sandbox)
-        return self._c.request(method, f"/v1/browser-sandboxes/{_seg(name)}{tail}", body=body,
-                               query={"owner": team})
 
 
 # The most one ``read`` answers; ``download`` reads in chunks of it. Above the longest action timeout (30 min).

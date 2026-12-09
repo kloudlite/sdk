@@ -28,7 +28,7 @@ if (typeof fetch !== "function" || typeof AbortSignal?.timeout !== "function") {
   throw new Error("kloudlite SDK needs fetch and AbortSignal.timeout: Node 20.16+ or Bun");
 }
 
-export const VERSION = "0.9.0";
+export const VERSION = "0.9.1";
 const USER_AGENT = `kloudlite-sdk-typescript/${VERSION}`;
 const NO_LOGIN = "no Kode login: pass token=, set KODE_TOKEN, or run kode login";
 const EXPIRED = "the Kode login has expired: run kode login";
@@ -46,7 +46,7 @@ export interface KloudliteOptions {
   timeoutMs?: number;
 }
 
-/** The codes a tool box (design §8.5) or a browser sandbox answers in `{code, message, hint?}`. */
+/** The codes a tool box (design §8.5) answers in `{code, message, hint?}`. */
 export type ErrorCode =
   | "STOPPED" | "RUNNING_LIMIT" | "NO_CAPACITY" | "QUEUE_FULL" | "HUMAN_IN_CONTROL" | "NOT_CONTROLLER" | "VIEW_ONLY"
   | "BAD_INPUT" | "NO_SUCH_ACTION" | "ACTION_TIMEOUT" | "ENGINE_RESTARTED" | "TOO_LARGE" | "BAD_PATH" | "ENGINE_ERROR"
@@ -138,7 +138,6 @@ export class Kloudlite {
   readonly pipelines: Pipelines;
   readonly boxes: Boxes;
   readonly mcpServers: McpServers;
-  readonly browserSandboxes: BrowserSandboxes;
   readonly toolBoxes: ToolBoxes;
   private readonly baseUrl: string;
   private readonly token: string;
@@ -169,7 +168,6 @@ export class Kloudlite {
     this.pipelines = new Pipelines(this);
     this.boxes = new Boxes(this);
     this.mcpServers = new McpServers(this);
-    this.browserSandboxes = new BrowserSandboxes(this);
     this.toolBoxes = new ToolBoxes(this);
   }
 
@@ -1310,9 +1308,129 @@ export class Boxes {
     return this.at("POST", box, "/browser/stop");
   }
 
-  /** One action of the `browser` tool, as `BrowserSandboxes.act`: `browserAction({ box, action: "navigate", url })`. */
+  /** One action of the `browser` tool: `browserAction({ box, action: "navigate", url })`. */
   browserAction({ box, action, ...args }: BoxRef & { action: string; [arg: string]: unknown }) {
     return this.at("POST", box, "/browser/actions", { action, ...args });
+  }
+
+  /** The page as an accessibility tree with refs; `scope` (a ref or text) narrows it, `offset` (lines) pages on from `next_offset`. */
+  browserSnapshot({ box, tab, scope, maxChars, interactiveOnly, offset }: BoxRef & {
+    tab?: string; scope?: string; maxChars?: number; interactiveOnly?: boolean; offset?: number;
+  }) {
+    return this.browserActTyped<SnapshotResult>({ box, action: "snapshot", args: { tab, scope, max_chars: maxChars, interactive_only: interactiveOnly, offset } });
+  }
+
+  browserClick({ box, target, button, count, modifiers }: BoxRef & ClickOptions) {
+    return this.browserActTyped<ClickResult>({ box, action: "click", args: { ...target, button, count, modifiers } });
+  }
+
+  browserDblclick({ box, target, button, modifiers }: BoxRef & Omit<ClickOptions, "count">) {
+    return this.browserActTyped<ClickResult>({ box, action: "dblclick", args: { ...target, button, modifiers } });
+  }
+
+  /** Drag `target` onto `to` (a target) or the point `toX`/`toY`. */
+  browserDrag({ box, target, to, toX, toY }: BoxRef & { target: BrowserTarget; to?: BrowserTarget; toX?: number; toY?: number }) {
+    return this.browserActTyped({ box, action: "drag", args: { ...target, to, to_x: toX, to_y: toY } });
+  }
+
+  browserHover({ box, target }: BoxRef & { target: BrowserTarget }) {
+    return this.browserActTyped({ box, action: "hover", args: { ...target } });
+  }
+
+  browserFocus({ box, target }: BoxRef & { target: BrowserTarget }) {
+    return this.browserActTyped({ box, action: "focus", args: { ...target } });
+  }
+
+  /** Type `value` into `target`; `submit` presses Enter after. */
+  browserType({ box, target, value, submit }: BoxRef & { target: BrowserTarget; value: string; submit?: boolean }) {
+    return this.browserActTyped({ box, action: "type", args: { ...target, value, submit } });
+  }
+
+  browserSelect({ box, target, value }: BoxRef & { target: BrowserTarget; value: string }) {
+    return this.browserActTyped({ box, action: "select", args: { ...target, value } });
+  }
+
+  /** Put a file into a file input: `path` in the box's files, or `name` with `contentB64`. */
+  browserUpload({ box, target, path, name, contentB64 }: BoxRef & { target: BrowserTarget; path?: string; name?: string; contentB64?: string }) {
+    return this.browserActTyped({ box, action: "upload", args: { ...target, path, name, content_b64: contentB64 } });
+  }
+
+  /** No target: the page; a target alone: into view; `direction` with `amount` (CSS px) wheels at the target or the viewport. */
+  browserScroll({ box, target, direction, amount }: BoxRef & { target?: BrowserTarget; direction?: "up" | "down" | "left" | "right"; amount?: number }) {
+    return this.browserActTyped({ box, action: "scroll", args: { ...target, direction, amount } });
+  }
+
+  /** `innerText` of `target`, the page, or a downloaded `file`. */
+  browserReadText({ box, target, maxChars, file }: BoxRef & { target?: BrowserTarget; maxChars?: number; file?: string }) {
+    return this.browserActTyped<{ text: string; chars: number; truncated: boolean }>({ box, action: "read_text", args: { ...target, max_chars: maxChars, file } });
+  }
+
+  /** Wait for one of `text`, `selector`, `url` (contains), `ref` or `idle`; `gone` waits for it to go away. */
+  browserWaitFor({ box, text, selector, url, ref, idle, gone, timeoutMs, tab }: BoxRef & {
+    text?: string; selector?: string; url?: string; ref?: string; idle?: boolean; gone?: boolean; timeoutMs?: number; tab?: string;
+  }) {
+    return this.browserActTyped({ box, action: "wait_for", args: { text, selector, url, ref, idle, gone, timeout_ms: timeoutMs, tab } });
+  }
+
+  /** Answer the tab's open JS dialog. */
+  browserDialog({ box, accept, promptText, tab }: BoxRef & { accept: boolean; promptText?: string; tab?: string }) {
+    return this.browserActTyped({ box, action: "dialog", args: { accept, prompt_text: promptText, tab } });
+  }
+
+  browserSwitchTab({ box, tab }: BoxRef & { tab: string }) {
+    return this.browserActTyped({ box, action: "switch_tab", args: { tab } });
+  }
+
+  /** Play, pause, seek (to `time` seconds), mute or unmute a `<video>`/`<audio>`. */
+  browserMedia({ box, target, op, time }: BoxRef & { target: BrowserTarget; op: "play" | "pause" | "seek" | "mute" | "unmute"; time?: number }) {
+    return this.browserActTyped({ box, action: "media", args: { ...target, op, time } });
+  }
+
+  /** Finished downloads (`files`) and those still running (`in_progress`). */
+  browserDownloads({ box }: BoxRef) {
+    return this.browserActTyped<{ files: unknown[]; in_progress: unknown[] }>({ box, action: "downloads" });
+  }
+
+  /** Open `url` in the active tab (or `tab`). */
+  browserNavigate({ box, url, tab }: BoxRef & { url: string; tab?: string }) {
+    return this.browserActTyped({ box, action: "navigate", args: { url, tab } });
+  }
+
+  /** `{ bytes, image: { mime, data_b64 } }`; `full` is the whole page, `format` png or jpeg. */
+  browserScreenshot({ box, tab, full, format }: BoxRef & { tab?: string; full?: boolean; format?: "png" | "jpeg" }) {
+    return this.browserActTyped<{ bytes: number; image: { mime: string; data_b64: string } }>({ box, action: "screenshot", args: { tab, full, format } });
+  }
+
+  /** The open tabs. */
+  browserTabs({ box }: BoxRef) {
+    return this.browserActTyped({ box, action: "tabs" });
+  }
+
+  /** `{ url, token, expires_at }` (the token lasts 10 minutes): `control` can send input, `view` only watches. */
+  browserDoor({ box, mode = "control" }: BoxRef & { mode?: DoorMode }) {
+    return this.at<{ url: string; token: string; expires_at: number }>("POST", box, "/browser/door", { mode });
+  }
+
+  /** `"take"`: a person takes control from the agent; `"release"` hands it back. */
+  browserControl({ box, action }: BoxRef & { action: "take" | "release" }) {
+    return this.at("POST", box, "/browser/control", { action });
+  }
+
+  /**
+   * Ask a person to take over (a captcha, a login) and wait until they hand back or `waitSecs` runs out. The service holds
+   * each call up to 50 s and answers `waiting`; this calls again (the same ask) until the state is not `waiting`.
+   */
+  async browserAskHuman({ box, reason, waitSecs }: BoxRef & { reason: string; waitSecs?: number }): Promise<AskHumanResult> {
+    const [owner, name] = owned(box);
+    for (;;) {
+      const { body } = await this.c[RAW]("POST", `/v1/boxes/${seg(name)}/browser/actions`, { action: "ask_human", reason, wait_secs: waitSecs }, { owner }, { timeoutMs: ASK_HUMAN_CALL_MS });
+      const r = body as AskHumanResult;
+      if (r.state !== "waiting") return r;
+    }
+  }
+
+  private browserActTyped<T = unknown>({ box, action, args = {} }: BoxRef & { action: string; args?: ToolArgs }) {
+    return this.at<T>("POST", box, "/browser/actions", { ...args, action });
   }
 
   /** Keep the TOTP secret of an `otpauth://totp/` URI; it never comes back out. */
@@ -1450,7 +1568,7 @@ export class Boxes {
     return this.work("write", box, "POST", "/git/push", { repo, branch, token, user: gitUser });
   }
 
-  /** Ask the person a question; `kind` is `approve`, `choice`, `text` or `secret`. Answering is the console's alone. 201 with the question's `id`. */
+  /** Ask the person a question; `kind` is `approve`, `choose`, `text` or `secret`. Answering is the console's alone. 201 with the question's `id`. */
   askQuestion({ box, kind, question, options }: BoxRef & { kind: string; question: string; options?: string[] }) {
     return this.at("POST", box, "/ask", { kind, question, options });
   }
@@ -1698,7 +1816,7 @@ export interface SnapshotResult {
   truncated: boolean;
   /** Pass as `offset` for the next page of lines. */
   next_offset?: number;
-  /** Why the page looks like a challenge (captcha): only a person may go on; see `askHuman`. */
+  /** Why the page looks like a challenge (captcha): only a person may go on; see `browserAskHuman`. */
   challenge?: string;
   hint?: string;
 }
@@ -1713,172 +1831,6 @@ export interface AskHumanResult {
 
 /** One `ask_human` call is held up to 50 s by the service; the client waits past that. */
 const ASK_HUMAN_CALL_MS = 70_000;
-
-/** A browser sandbox: `"name"`, `"team/name"`, or its id (`bs-…`). */
-export interface BrowserSandboxRef {
-  sandbox: string;
-}
-
-/** Cloud Chromium browsers that keep cookies, storage, tabs and downloads, over `/v1/browser-sandboxes`. */
-export class BrowserSandboxes {
-  constructor(private readonly c: Kloudlite) {}
-
-  /** 201; it starts running unless `running` is false. */
-  create({ sandbox, sizeGb, locale, timezone, viewport, tabs, memoryMb, running, idleStopMinutes }: BrowserSandboxRef & {
-    sizeGb: number;
-    locale?: string;
-    timezone?: string;
-    viewport?: { width: number; height: number };
-    tabs?: number;
-    memoryMb?: number;
-    running?: boolean;
-    idleStopMinutes?: number;
-  }) {
-    const [team, name] = owned(sandbox);
-    const limits = tabs === undefined && memoryMb === undefined ? undefined : { tabs, memoryMb };
-    return this.c.request("POST", "/v1/browser-sandboxes", {
-      name, team, sizeGb, locale, timezone, viewport, limits, running, idleStopMinutes,
-    });
-  }
-
-  list({ team }: { team?: string } = {}) {
-    return this.c.request<unknown[]>("GET", "/v1/browser-sandboxes", undefined, { team });
-  }
-
-  get({ sandbox }: BrowserSandboxRef) {
-    return this.at("GET", sandbox);
-  }
-
-  /** 202; its state, downloads and snapshots go with it. */
-  delete({ sandbox }: BrowserSandboxRef) {
-    return this.at("DELETE", sandbox);
-  }
-
-  resize({ sandbox, sizeGb }: BrowserSandboxRef & { sizeGb: number }) {
-    return this.at("PUT", sandbox, "/size", { sizeGb });
-  }
-
-  /** Minutes unused before a running browser stops itself (0..=1440, 0 never); from the next start. */
-  setIdle({ sandbox, minutes }: BrowserSandboxRef & { minutes: number }) {
-    return this.at("PATCH", sandbox, "", { idleStopMinutes: minutes });
-  }
-
-  /** 409 `RUNNING_LIMIT` past 3 running; 503 `NO_CAPACITY` means try again. */
-  start({ sandbox }: BrowserSandboxRef) {
-    return this.at("POST", sandbox, "/start");
-  }
-
-  /** Saves the state and closes the browser. */
-  stop({ sandbox }: BrowserSandboxRef) {
-    return this.at("POST", sandbox, "/stop");
-  }
-
-  /** One action of the `browser` tool; `args` are its own arguments, e.g. `{ url }` for `navigate`. */
-  act<T = unknown>({ sandbox, action, args = {} }: BrowserSandboxRef & { action: string; args?: ToolArgs }) {
-    return this.at<T>("POST", sandbox, "/actions", { ...args, action });
-  }
-
-  /** The page as an accessibility tree with refs; `scope` (a ref or text) narrows it, `offset` (lines) pages on from `next_offset`. */
-  snapshot({ sandbox, tab, scope, maxChars, interactiveOnly, offset }: BrowserSandboxRef & {
-    tab?: string; scope?: string; maxChars?: number; interactiveOnly?: boolean; offset?: number;
-  }) {
-    return this.act<SnapshotResult>({ sandbox, action: "snapshot", args: { tab, scope, max_chars: maxChars, interactive_only: interactiveOnly, offset } });
-  }
-
-  click({ sandbox, target, button, count, modifiers }: BrowserSandboxRef & ClickOptions) {
-    return this.act<ClickResult>({ sandbox, action: "click", args: { ...target, button, count, modifiers } });
-  }
-
-  dblclick({ sandbox, target, button, modifiers }: BrowserSandboxRef & Omit<ClickOptions, "count">) {
-    return this.act<ClickResult>({ sandbox, action: "dblclick", args: { ...target, button, modifiers } });
-  }
-
-  /** Drag `target` onto `to` (a target) or the point `toX`/`toY`. */
-  drag({ sandbox, target, to, toX, toY }: BrowserSandboxRef & { target: BrowserTarget; to?: BrowserTarget; toX?: number; toY?: number }) {
-    return this.act({ sandbox, action: "drag", args: { ...target, to, to_x: toX, to_y: toY } });
-  }
-
-  hover({ sandbox, target }: BrowserSandboxRef & { target: BrowserTarget }) {
-    return this.act({ sandbox, action: "hover", args: { ...target } });
-  }
-
-  focus({ sandbox, target }: BrowserSandboxRef & { target: BrowserTarget }) {
-    return this.act({ sandbox, action: "focus", args: { ...target } });
-  }
-
-  /** Type `value` into `target`; `submit` presses Enter after. */
-  type({ sandbox, target, value, submit }: BrowserSandboxRef & { target: BrowserTarget; value: string; submit?: boolean }) {
-    return this.act({ sandbox, action: "type", args: { ...target, value, submit } });
-  }
-
-  select({ sandbox, target, value }: BrowserSandboxRef & { target: BrowserTarget; value: string }) {
-    return this.act({ sandbox, action: "select", args: { ...target, value } });
-  }
-
-  /** Put a file into a file input: `path` in the sandbox's files area, or `name` with `contentB64`. */
-  upload({ sandbox, target, path, name, contentB64 }: BrowserSandboxRef & { target: BrowserTarget; path?: string; name?: string; contentB64?: string }) {
-    return this.act({ sandbox, action: "upload", args: { ...target, path, name, content_b64: contentB64 } });
-  }
-
-  /** No target: the page; a target alone: into view; `direction` with `amount` (CSS px) wheels at the target or the viewport. */
-  scroll({ sandbox, target, direction, amount }: BrowserSandboxRef & { target?: BrowserTarget; direction?: "up" | "down" | "left" | "right"; amount?: number }) {
-    return this.act({ sandbox, action: "scroll", args: { ...target, direction, amount } });
-  }
-
-  /** `innerText` of `target`, the page, or a downloaded `file`. */
-  readText({ sandbox, target, maxChars, file }: BrowserSandboxRef & { target?: BrowserTarget; maxChars?: number; file?: string }) {
-    return this.act<{ text: string; chars: number; truncated: boolean }>({ sandbox, action: "read_text", args: { ...target, max_chars: maxChars, file } });
-  }
-
-  /** Wait for one of `text`, `selector`, `url` (contains), `ref` or `idle`; `gone` waits for it to go away. */
-  waitFor({ sandbox, text, selector, url, ref, idle, gone, timeoutMs, tab }: BrowserSandboxRef & {
-    text?: string; selector?: string; url?: string; ref?: string; idle?: boolean; gone?: boolean; timeoutMs?: number; tab?: string;
-  }) {
-    return this.act({ sandbox, action: "wait_for", args: { text, selector, url, ref, idle, gone, timeout_ms: timeoutMs, tab } });
-  }
-
-  /** Answer the tab's open JS dialog. */
-  dialog({ sandbox, accept, promptText, tab }: BrowserSandboxRef & { accept: boolean; promptText?: string; tab?: string }) {
-    return this.act({ sandbox, action: "dialog", args: { accept, prompt_text: promptText, tab } });
-  }
-
-  switchTab({ sandbox, tab }: BrowserSandboxRef & { tab: string }) {
-    return this.act({ sandbox, action: "switch_tab", args: { tab } });
-  }
-
-  /** Play, pause, seek (to `time` seconds), mute or unmute a `<video>`/`<audio>`. */
-  media({ sandbox, target, op, time }: BrowserSandboxRef & { target: BrowserTarget; op: "play" | "pause" | "seek" | "mute" | "unmute"; time?: number }) {
-    return this.act({ sandbox, action: "media", args: { ...target, op, time } });
-  }
-
-  /** Finished downloads (`files`) and those still running (`in_progress`). */
-  downloads({ sandbox }: BrowserSandboxRef) {
-    return this.act<{ files: unknown[]; in_progress: unknown[] }>({ sandbox, action: "downloads" });
-  }
-
-  /**
-   * Ask a person to take over (a captcha, a login) and wait until they hand back or `waitSecs` runs out. The service holds
-   * each call up to 50 s and answers `waiting`; this calls again (the same ask) until the state is not `waiting`.
-   */
-  async askHuman({ sandbox, reason, waitSecs }: BrowserSandboxRef & { reason: string; waitSecs?: number }): Promise<AskHumanResult> {
-    const [owner, name] = owned(sandbox);
-    for (;;) {
-      const { body } = await this.c[RAW]("POST", `/v1/browser-sandboxes/${seg(name)}/actions`, { action: "ask_human", reason, wait_secs: waitSecs }, { owner }, { timeoutMs: ASK_HUMAN_CALL_MS });
-      const r = body as AskHumanResult;
-      if (r.state !== "waiting") return r;
-    }
-  }
-
-  /** `"take"`: a person takes control from the agent; `"release"` hands it back. */
-  control({ sandbox, action }: BrowserSandboxRef & { action: "take" | "release" }) {
-    return this.at("POST", sandbox, "/control", { action });
-  }
-
-  private at<T = unknown>(method: string, sandbox: string, tail = "", body?: unknown) {
-    const [owner, name] = owned(sandbox);
-    return this.c.request<T>(method, `/v1/browser-sandboxes/${seg(name)}${tail}`, body, { owner });
-  }
-}
 
 /** A tool box: `"name"`, `"team/name"`, or its id (`tb-…`). */
 export interface ToolBoxRef {

@@ -4,7 +4,7 @@
 <dependency>
   <groupId>io.kloudlite</groupId>
   <artifactId>kloudlite-sdk</artifactId>
-  <version>0.9.0</version>
+  <version>0.9.1</version>
 </dependency>
 ```
 
@@ -61,8 +61,8 @@ try { kl.toolBoxes().start("acme/cad"); }
 catch (Kloudlite.ApiException e) { if ("RUNNING_LIMIT".equals(e.code)) System.err.println(e.hint); }
 ```
 
-Browser sandboxes have a typed helper per action (`snapshot`, `click`, `type`, `waitFor`, `askHuman`, ...); a `Target` is a ref, visible text or a point:
+A box's browser has a typed helper per action (`browserNavigate`, `browserSnapshot`, `browserClick`, `browserType`, `browserWaitFor`, `browserReadText`, `browserScreenshot`, `browserAskHuman`, ...); a `Target` is a ref, visible text or a point:
 
 ```java
-kl.browserSandboxes().click(new Kloudlite.BrowserClick().sandbox("b").target(Kloudlite.Target.byText("Sign in").nth(0)));
+kl.boxes().browserClick(new Kloudlite.BrowserClick().box("b").target(Kloudlite.Target.byText("Sign in").nth(0)));
 ```

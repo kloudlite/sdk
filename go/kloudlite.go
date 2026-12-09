@@ -37,7 +37,7 @@ import (
 	"time"
 )
 
-const Version = "0.9.0"
+const Version = "0.9.1"
 
 // NoLogin is the error of a client with no token.
 const NoLogin = "no Kode login: pass token=, set KODE_TOKEN, or run kode login"
@@ -50,7 +50,7 @@ var ErrNotImplemented = errors.New("not implemented")
 
 // ApiError is a non-2xx answer: Status is the HTTP code, Message the server's
 // text. Code and Hint are set when the server answered {code, message, hint?}
-// (a tool box or browser sandbox); Hint falls back to ErrorHints[Code].
+// (a tool box); Hint falls back to ErrorHints[Code].
 type ApiError struct {
 	Status  int
 	Message string
@@ -80,10 +80,9 @@ type Client struct {
 	Capsules     *Capsules
 	Pipelines    *Pipelines
 
-	Boxes            *Boxes
-	MCPServers       *MCPServers
-	BrowserSandboxes *BrowserSandboxes
-	ToolBoxes        *ToolBoxes
+	Boxes      *Boxes
+	MCPServers *MCPServers
+	ToolBoxes  *ToolBoxes
 
 	baseURL string
 	token   string
@@ -183,7 +182,6 @@ func New(opts Options) *Client {
 	c.Pipelines = &Pipelines{c}
 	c.Boxes = &Boxes{c}
 	c.MCPServers = &MCPServers{c}
-	c.BrowserSandboxes = &BrowserSandboxes{c}
 	c.ToolBoxes = &ToolBoxes{c}
 	return c
 }
@@ -1557,7 +1555,7 @@ func (c *Connectors) Delete(name string) error {
 	return c.c.call("DELETE", "/v1/connectors/"+seg(name), nil, nil, nil)
 }
 
-// ErrorHints says what to do about each code a tool box or browser sandbox
+// ErrorHints says what to do about each code a tool box
 // answers, when the server sends no hint of its own.
 var ErrorHints = map[string]string{
 	"STOPPED":          "start the box, then repeat the action; nothing starts one implicitly",

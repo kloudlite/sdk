@@ -28,7 +28,7 @@ require "timeout"
 require "uri"
 
 module Kloudlite
-  VERSION = "0.9.0"
+  VERSION = "0.9.1"
   USER_AGENT = "kloudlite-sdk-ruby/#{VERSION}".freeze
   NO_LOGIN = "no Kode login: pass token=, set KODE_TOKEN, or run kode login"
   EXPIRED = "the Kode login has expired: run kode login"
@@ -38,7 +38,7 @@ module Kloudlite
   FILES_CHUNK = 16 * 1024 * 1024
   FILES_TIMEOUT = 30
 
-  # What to do about each code a tool box or browser sandbox answers in {code, message, hint?},
+  # What to do about each code a tool box answers in {code, message, hint?},
   # when the server sends no hint of its own.
   ERROR_HINTS = {
     "STOPPED" => "start the box, then repeat the action; nothing starts one implicitly",
@@ -123,7 +123,7 @@ module Kloudlite
   class Client
     attr_reader :workspaces, :environments, :netgroups, :volumes,
                 :secrets, :connectors, :capsules, :pipelines,
-                :boxes, :mcp_servers, :browser_sandboxes, :tool_boxes
+                :boxes, :mcp_servers, :tool_boxes
 
     def initialize(base_url: nil, token: nil, timeout: 30)
       base_url = presence(base_url) || presence(ENV["KODE_URL"]) || presence(ENV["KLOUDLITE_URL"])
@@ -153,7 +153,6 @@ module Kloudlite
       @pipelines = Pipelines.new(self)
       @boxes = Boxes.new(self)
       @mcp_servers = McpServers.new(self)
-      @browser_sandboxes = BrowserSandboxes.new(self)
       @tool_boxes = ToolBoxes.new(self)
     end
 
@@ -821,9 +820,131 @@ module Kloudlite
       at("POST", box, "/browser/stop")
     end
 
-    # One action of the browser tool, as BrowserSandboxes#act: browser_action(box: b, action: "navigate", url: u).
+    # One action of the browser tool: browser_action(box: b, action: "navigate", url: u).
     def browser_action(box:, action:, **args)
       at("POST", box, "/browser/actions", body: { action: action, **args }.compact)
+    end
+
+    # The helpers below wrap +browser_action+. A +target+ is { ref: } | { text:, nth:?, exact:? } | { x:, y: },
+    # plus an optional tab:, and is flattened into the action's arguments.
+
+    # The page as an accessibility tree with refs; +scope+ (a ref or text) narrows it, +offset+
+    # (lines) pages on from the answer's "next_offset"; "challenge" says a captcha needs a person
+    # (see browser_ask_human). Answers tab, url, title, tree, refs, truncated.
+    def browser_snapshot(box:, tab: nil, scope: nil, max_chars: nil, interactive_only: nil, offset: nil)
+      browser_action(box: box, action: "snapshot", tab: tab, scope: scope, max_chars: max_chars,
+          interactive_only: interactive_only, offset: offset)
+    end
+
+    # Answers what the click changed: "url", "navigated", "opened_tab", "dialog", "message".
+    def browser_click(box:, target:, button: nil, count: nil, modifiers: nil)
+      browser_action(box: box, action: "click", **target, button: button, count: count, modifiers: modifiers)
+    end
+
+    def browser_dblclick(box:, target:, button: nil, modifiers: nil)
+      browser_action(box: box, action: "dblclick", **target, button: button, modifiers: modifiers)
+    end
+
+    # Drag +target+ onto +to+ (a target, kept nested) or the point +to_x+/+to_y+.
+    def browser_drag(box:, target:, to: nil, to_x: nil, to_y: nil)
+      browser_action(box: box, action: "drag", **target, to: to, to_x: to_x, to_y: to_y)
+    end
+
+    def browser_hover(box:, target:)
+      browser_action(box: box, action: "hover", **target)
+    end
+
+    def browser_focus(box:, target:)
+      browser_action(box: box, action: "focus", **target)
+    end
+
+    # Type +value+ into +target+; +submit+ presses Enter after.
+    def browser_type(box:, target:, value:, submit: nil)
+      browser_action(box: box, action: "type", **target, value: value, submit: submit)
+    end
+
+    def browser_select(box:, target:, value:)
+      browser_action(box: box, action: "select", **target, value: value)
+    end
+
+    # Put a file into a file input: +path+ in the box's files, or +name+ with +content_b64+.
+    def browser_upload(box:, target:, path: nil, name: nil, content_b64: nil)
+      browser_action(box: box, action: "upload", **target, path: path, name: name, content_b64: content_b64)
+    end
+
+    # No target: the page; a target alone: into view; +direction+ (up/down/left/right) with +amount+
+    # (CSS px) wheels at the target or the viewport.
+    def browser_scroll(box:, target: nil, direction: nil, amount: nil)
+      browser_action(box: box, action: "scroll", **(target || {}), direction: direction, amount: amount)
+    end
+
+    # innerText of +target+, the page, or a downloaded +file+; answers text, chars, truncated.
+    def browser_read_text(box:, target: nil, max_chars: nil, file: nil)
+      browser_action(box: box, action: "read_text", **(target || {}), max_chars: max_chars, file: file)
+    end
+
+    # Wait for one of +text+, +selector+, +url+ (contains), +ref+ or +idle+; +gone+ waits for it to go away.
+    def browser_wait_for(box:, text: nil, selector: nil, url: nil, ref: nil, idle: nil, gone: nil, timeout_ms: nil, tab: nil)
+      browser_action(box: box, action: "wait_for", text: text, selector: selector, url: url, ref: ref,
+          idle: idle, gone: gone, timeout_ms: timeout_ms, tab: tab)
+    end
+
+    # Answer the tab's open JS dialog.
+    def browser_dialog(box:, accept:, prompt_text: nil, tab: nil)
+      browser_action(box: box, action: "dialog", accept: accept, prompt_text: prompt_text, tab: tab)
+    end
+
+    def browser_switch_tab(box:, tab:)
+      browser_action(box: box, action: "switch_tab", tab: tab)
+    end
+
+    # Play, pause, seek (to +time+ seconds), mute or unmute a <video> or <audio>.
+    def browser_media(box:, target:, op:, time: nil)
+      browser_action(box: box, action: "media", **target, op: op, time: time)
+    end
+
+    # Finished downloads ("files") and those still running ("in_progress").
+    def browser_downloads(box:)
+      browser_action(box: box, action: "downloads")
+    end
+
+    # Open +url+ in the active tab (or +tab+).
+    def browser_navigate(box:, url:, tab: nil)
+      browser_action(box: box, action: "navigate", url: url, tab: tab)
+    end
+
+    # Answers { bytes, image: { mime, data_b64 } }; +full+ is the whole page, +format+ png or jpeg.
+    def browser_screenshot(box:, tab: nil, full: nil, format: nil)
+      browser_action(box: box, action: "screenshot", tab: tab, full: full, format: format)
+    end
+
+    # The open tabs.
+    def browser_tabs(box:)
+      browser_action(box: box, action: "tabs")
+    end
+
+    # Answers { url, token, expires_at } (the token lasts 10 minutes): "control" can send input,
+    # "view" only watches.
+    def browser_door(box:, mode: "control")
+      at("POST", box, "/browser/door", body: { mode: mode })
+    end
+
+    # "take": a person takes control from the agent; "release" hands it back.
+    def browser_control(box:, action:)
+      at("POST", box, "/browser/control", body: { action: action })
+    end
+
+    # Ask a person to take over (a captcha, a login) and wait until they hand back or +wait_secs+
+    # runs out. The service holds each call up to 50 s and answers state "waiting"; this calls
+    # again until the state is not "waiting". Answers { state: handed_back|timed_out, handedBack,
+    # controller, remaining_secs?, hint? }.
+    def browser_ask_human(box:, reason:, wait_secs: nil)
+      owner, name = owned(box)
+      loop do
+        r = @c.request("POST", "/v1/boxes/#{seg(name)}/browser/actions", query: { owner: owner }, timeout: 70,
+                       body: { action: "ask_human", reason: reason, wait_secs: wait_secs }.compact)
+        return r unless r.is_a?(Hash) && r["state"] == "waiting"
+      end
     end
 
     # Keep the TOTP secret of an otpauth://totp/ URI; it never comes back out.
@@ -955,7 +1076,7 @@ module Kloudlite
       work("write", box, "POST", "/git/push", { repo: repo, branch: branch, token: token, user: git_user })
     end
 
-    # Ask the person a question; +kind+ is approve, choice, text or secret. Answering is the console's
+    # Ask the person a question; +kind+ is approve, choose, text or secret. Answering is the console's
     # alone. 201 with the question's "id".
     def ask_question(box:, kind:, question:, options: nil)
       at("POST", box, "/ask", body: { kind: kind, question: question, options: options }.compact)
@@ -1265,172 +1386,6 @@ module Kloudlite
     def at(method, server, tail = "", body: nil, query: {})
       owner, name = owned(server)
       @c.request(method, "/v1/mcp-servers/#{seg(name)}#{tail}", body: body, query: { owner: owner, **query })
-    end
-  end
-
-  # Cloud Chromium browsers that keep cookies, storage, tabs and downloads, over
-  # /v1/browser-sandboxes. A sandbox is named "name", "team/name" or by its id.
-  class BrowserSandboxes
-    include Names
-
-    def initialize(client)
-      @c = client
-    end
-
-    # 201; it starts running unless +running+ is false. +viewport+ is { width:, height: }.
-    def create(sandbox:, size_gb:, locale: nil, timezone: nil, viewport: nil, tabs: nil, memory_mb: nil,
-               running: nil, idle_stop_minutes: nil)
-      team, name = owned(sandbox)
-      limits = { tabs: tabs, memoryMb: memory_mb }.compact
-      @c.request("POST", "/v1/browser-sandboxes",
-                 body: { name: name, team: team, sizeGb: size_gb, locale: locale, timezone: timezone,
-                         viewport: viewport, limits: limits.empty? ? nil : limits, running: running,
-                         idleStopMinutes: idle_stop_minutes }.compact)
-    end
-
-    def list(team: nil)
-      @c.request("GET", "/v1/browser-sandboxes", query: { team: team })
-    end
-
-    def get(sandbox:)
-      at("GET", sandbox)
-    end
-
-    # 202; its state, downloads and snapshots go with it.
-    def delete(sandbox:)
-      at("DELETE", sandbox)
-    end
-
-    def resize(sandbox:, size_gb:)
-      at("PUT", sandbox, "/size", body: { sizeGb: size_gb })
-    end
-
-    # Minutes unused before a running browser stops itself (0..=1440, 0 never); from the next start.
-    def set_idle(sandbox:, minutes:)
-      at("PATCH", sandbox, body: { idleStopMinutes: minutes })
-    end
-
-    # 409 RUNNING_LIMIT past 3 running; 503 NO_CAPACITY means try again.
-    def start(sandbox:)
-      at("POST", sandbox, "/start")
-    end
-
-    # Saves the state and closes the browser.
-    def stop(sandbox:)
-      at("POST", sandbox, "/stop")
-    end
-
-    # One action of the browser tool, e.g. act(sandbox: s, action: "navigate", url: u); every
-    # other keyword is that action's own argument.
-    def act(sandbox:, action:, **args)
-      at("POST", sandbox, "/actions", body: { **args, action: action }.compact)
-    end
-
-    # "take": a person takes control from the agent; "release" hands it back.
-    def control(sandbox:, action:)
-      at("POST", sandbox, "/control", body: { action: action })
-    end
-
-    # The helpers below wrap +act+. A +target+ is { ref: } | { text:, nth:?, exact:? } | { x:, y: },
-    # plus an optional tab:, and is flattened into the action's arguments.
-
-    # The page as an accessibility tree with refs; +scope+ (a ref or text) narrows it, +offset+
-    # (lines) pages on from the answer's "next_offset"; "challenge" says a captcha needs a person
-    # (see ask_human). Answers tab, url, title, tree, refs, truncated.
-    def snapshot(sandbox:, tab: nil, scope: nil, max_chars: nil, interactive_only: nil, offset: nil)
-      act(sandbox: sandbox, action: "snapshot", tab: tab, scope: scope, max_chars: max_chars,
-          interactive_only: interactive_only, offset: offset)
-    end
-
-    # Answers what the click changed: "url", "navigated", "opened_tab", "dialog", "message".
-    def click(sandbox:, target:, button: nil, count: nil, modifiers: nil)
-      act(sandbox: sandbox, action: "click", **target, button: button, count: count, modifiers: modifiers)
-    end
-
-    def dblclick(sandbox:, target:, button: nil, modifiers: nil)
-      act(sandbox: sandbox, action: "dblclick", **target, button: button, modifiers: modifiers)
-    end
-
-    # Drag +target+ onto +to+ (a target, kept nested) or the point +to_x+/+to_y+.
-    def drag(sandbox:, target:, to: nil, to_x: nil, to_y: nil)
-      act(sandbox: sandbox, action: "drag", **target, to: to, to_x: to_x, to_y: to_y)
-    end
-
-    def hover(sandbox:, target:)
-      act(sandbox: sandbox, action: "hover", **target)
-    end
-
-    def focus(sandbox:, target:)
-      act(sandbox: sandbox, action: "focus", **target)
-    end
-
-    # Type +value+ into +target+; +submit+ presses Enter after.
-    def type(sandbox:, target:, value:, submit: nil)
-      act(sandbox: sandbox, action: "type", **target, value: value, submit: submit)
-    end
-
-    def select(sandbox:, target:, value:)
-      act(sandbox: sandbox, action: "select", **target, value: value)
-    end
-
-    # Put a file into a file input: +path+ in the sandbox's files area, or +name+ with +content_b64+.
-    def upload(sandbox:, target:, path: nil, name: nil, content_b64: nil)
-      act(sandbox: sandbox, action: "upload", **target, path: path, name: name, content_b64: content_b64)
-    end
-
-    # No target: the page; a target alone: into view; +direction+ (up/down/left/right) with +amount+
-    # (CSS px) wheels at the target or the viewport.
-    def scroll(sandbox:, target: nil, direction: nil, amount: nil)
-      act(sandbox: sandbox, action: "scroll", **(target || {}), direction: direction, amount: amount)
-    end
-
-    # innerText of +target+, the page, or a downloaded +file+; answers text, chars, truncated.
-    def read_text(sandbox:, target: nil, max_chars: nil, file: nil)
-      act(sandbox: sandbox, action: "read_text", **(target || {}), max_chars: max_chars, file: file)
-    end
-
-    # Wait for one of +text+, +selector+, +url+ (contains), +ref+ or +idle+; +gone+ waits for it to go away.
-    def wait_for(sandbox:, text: nil, selector: nil, url: nil, ref: nil, idle: nil, gone: nil, timeout_ms: nil, tab: nil)
-      act(sandbox: sandbox, action: "wait_for", text: text, selector: selector, url: url, ref: ref,
-          idle: idle, gone: gone, timeout_ms: timeout_ms, tab: tab)
-    end
-
-    # Answer the tab's open JS dialog.
-    def dialog(sandbox:, accept:, prompt_text: nil, tab: nil)
-      act(sandbox: sandbox, action: "dialog", accept: accept, prompt_text: prompt_text, tab: tab)
-    end
-
-    def switch_tab(sandbox:, tab:)
-      act(sandbox: sandbox, action: "switch_tab", tab: tab)
-    end
-
-    # Play, pause, seek (to +time+ seconds), mute or unmute a <video> or <audio>.
-    def media(sandbox:, target:, op:, time: nil)
-      act(sandbox: sandbox, action: "media", **target, op: op, time: time)
-    end
-
-    # Finished downloads ("files") and those still running ("in_progress").
-    def downloads(sandbox:)
-      act(sandbox: sandbox, action: "downloads")
-    end
-
-    # Ask a person to take over (a captcha, a login) and wait until they hand back or +wait_secs+
-    # runs out. The service holds each call up to 50 s and answers state "waiting"; this calls
-    # again until the state is not "waiting". Answers { state: handed_back|timed_out, handedBack,
-    # controller, remaining_secs?, hint? }.
-    def ask_human(sandbox:, reason:, wait_secs: nil)
-      loop do
-        r = at("POST", sandbox, "/actions", body: { action: "ask_human", reason: reason, wait_secs: wait_secs }.compact,
-               timeout: 70)
-        return r unless r.is_a?(Hash) && r["state"] == "waiting"
-      end
-    end
-
-    private
-
-    def at(method, sandbox, tail = "", body: nil, timeout: nil)
-      owner, name = owned(sandbox)
-      @c.request(method, "/v1/browser-sandboxes/#{seg(name)}#{tail}", body: body, query: { owner: owner }, timeout: timeout)
     end
   end
 
