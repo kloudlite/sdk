@@ -369,6 +369,11 @@ func (s *ToolBoxes) Download(req ToolBoxFile) ([]byte, error) {
 	}
 }
 
+// Control is "take" (a person takes control of the box) or "release".
+func (s *ToolBoxes) Control(box, action string) (map[string]any, error) {
+	return s.obj("POST", box, "/control", map[string]string{"action": action})
+}
+
 // History answers the box's last 200 actions.
 func (s *ToolBoxes) History(box string) ([]map[string]any, error) {
 	var out []map[string]any

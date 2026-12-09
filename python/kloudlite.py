@@ -39,7 +39,7 @@ import uuid
 
 __all__ = ["Kloudlite", "ApiError", "CapsuleTerminated", "ERROR_HINTS"]
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 USER_AGENT = f"kloudlite-sdk-python/{VERSION}"
 NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
 
@@ -119,8 +119,7 @@ class Kloudlite:
         self.connectors = Connectors(self)
         self.capsules = Capsules(self)
         self.pipelines = Pipelines(self)
-        self.static_sandboxes = StaticSandboxes(self)
-        self.code_boxes = CodeBoxes(self)
+        self.boxes = Boxes(self)
         self.mcp_servers = McpServers(self)
         self.browser_sandboxes = BrowserSandboxes(self)
         self.tool_boxes = ToolBoxes(self)
@@ -722,102 +721,60 @@ class Volumes:
         return f"/v1/volumes/{_seg(owner)}/{_seg(name)}{tail}"
 
 
-class StaticSandboxes:
-    """Storage-only sandboxes of files, over ``/v1/static-sandboxes``. A sandbox is named
-    ``"name"`` (your own), ``"team/name"`` (a team's) or by its id."""
+class Boxes:
+    """Boxes, over ``/v1/boxes``: a folder of files on a volume of its own size cap, with no VM.
+    With its ``code`` capability on it also runs JavaScript cells over the files, and the names
+    a cell saves outlive it. A box is named ``"name"`` (your own), ``"team/name"`` (a team's) or by
+    its id. An MCP attachment is ``{"server": id, "as": alias, "vars": {...}, "tools": [...]}``,
+    all but ``server`` optional."""
 
     def __init__(self, client: Kloudlite):
         self._c = client
 
-    def create(self, *, sandbox: str, size_gb: int, description: str | None = None,
-               labels: dict | None = None, from_sandbox: str | None = None):
-        """201 with the sandbox (its ``id``); ``from_sandbox`` (``[owner/]name[@ref]``) makes it a
-        clone of that snapshot (202)."""
-        team, name = _owned(sandbox)
-        return self._c.request("POST", "/v1/static-sandboxes", body=_drop({
-            "name": name, "team": team, "size_gb": size_gb, "description": description,
-            "labels": labels, "from": from_sandbox}))
+    def create(self, *, box: str, size_gb: int, capabilities: list | None = None,
+               code: dict | None = None):
+        """201 with the box. ``capabilities`` (``["code"]``) turns on what it does beyond holding
+        files; ``code`` is the settings of :meth:`enable` (``{"limits", "mcp", "attachKode"}``)."""
+        team, name = _owned(box)
+        return self._c.request("POST", "/v1/boxes", body=_drop({
+            "name": name, "team": team, "size_gb": size_gb, "capabilities": capabilities,
+            "code": code}))
 
     def list(self, *, team: str | None = None, shared: bool = False):
-        """Your sandboxes (or ``team``'s); ``shared`` adds those shared with you."""
-        return self._c.request("GET", "/v1/static-sandboxes",
+        """Your boxes (or ``team``'s); ``shared`` adds those shared with you."""
+        return self._c.request("GET", "/v1/boxes",
                                query={"team": team, "shared": "1" if shared else None})
-
-    def get(self, *, sandbox: str):
-        return self._at("GET", sandbox)
-
-    def delete(self, *, sandbox: str):
-        """202; its files and snapshots go with it."""
-        return self._at("DELETE", sandbox)
-
-    def resize(self, *, sandbox: str, size_gb: int):
-        """Grow while the quota has room; a shrink below the bytes it holds is a 409."""
-        return self._at("PUT", sandbox, "/size", body={"size_gb": size_gb})
-
-    def share(self, *, sandbox: str, team: str, mode: str = "read"):
-        """Share it with ``team``, ``mode`` ``"read"`` or ``"write"``; again changes the mode."""
-        return self._at("PUT", sandbox, "/shares", body={"team": team, "mode": mode})
-
-    def unshare(self, *, sandbox: str, team: str):
-        return self._at("DELETE", sandbox, "/shares", body={"team": team})
-
-    def snapshots(self, *, sandbox: str):
-        """Its snapshots, newest first."""
-        return self._at("GET", sandbox, "/snapshots")
-
-    def take_snapshot(self, *, sandbox: str, message: str | None = None, tag: str | None = None):
-        return self._at("POST", sandbox, "/snapshots", body=_drop({"message": message, "tag": tag}))
-
-    def restore(self, *, sandbox: str, snapshot: str):
-        """Put ``snapshot`` (a version, a tag or a snapshot id) back in place (202)."""
-        return self._at("POST", sandbox, "/restore", body={"from": snapshot})
-
-    def clone(self, *, sandbox: str, to: str, snapshot: str | None = None,
-              size_gb: int | None = None):
-        """A new sandbox ``to`` (``"team/name"`` for a team's) from ``snapshot``, else the newest (202)."""
-        team, name = _owned(to)
-        return self._at("POST", sandbox, "/clone", body=_drop({
-            "to": name, "team": team, "from": snapshot, "size_gb": size_gb}))
-
-    def _at(self, method: str, sandbox: str, tail: str = "", body=None):
-        team, name = _owned(sandbox)
-        return self._c.request(method, f"/v1/static-sandboxes/{_seg(name)}{tail}", body=body,
-                               query={"owner": team})
-
-
-class CodeBoxes:
-    """JavaScript runtimes whose saved names and files outlive each cell, over ``/v1/code-boxes``.
-    A box is named ``"name"``, ``"team/name"`` or by its id (``cb-…``). An MCP attachment is
-    ``{"server": id, "as": alias, "vars": {...}, "tools": [...]}``, all but ``server`` optional."""
-
-    def __init__(self, client: Kloudlite):
-        self._c = client
-
-    def create(self, *, box: str, size_gb: int | None = None, memory_mb: int | None = None,
-               cell_timeout_ms: int | None = None, from_box: str | None = None,
-               from_snapshot: str | None = None, mcp: list | None = None,
-               attach_kode: bool | None = None):
-        """201 with the box. ``from_box`` (with ``from_snapshot``, else its newest) makes a clone;
-        ``attach_kode`` (server default true) attaches Kode's own tools as ``kode``."""
-        team, name = _owned(box)
-        limits = _drop({"memoryMb": memory_mb, "cellTimeoutMs": cell_timeout_ms})
-        return self._c.request("POST", "/v1/code-boxes", body=_drop({
-            "name": name, "team": team, "sizeGb": size_gb, "limits": limits or None,
-            "from": _drop({"box": from_box, "snapshot": from_snapshot}) if from_box else None,
-            "mcp": mcp, "attachKode": attach_kode}))
-
-    def list(self, *, team: str | None = None):
-        return self._c.request("GET", "/v1/code-boxes", query={"team": team})
 
     def get(self, *, box: str):
         return self._at("GET", box)
 
     def delete(self, *, box: str):
-        """202; its saved state and snapshots go with it."""
+        """202; its files and saved state go with it."""
         return self._at("DELETE", box)
 
     def resize(self, *, box: str, size_gb: int):
-        return self._at("PUT", box, "/size", body={"sizeGb": size_gb})
+        """Grow while the quota has room; a shrink below the bytes it holds is a 409."""
+        return self._at("PUT", box, "/size", body={"size_gb": size_gb})
+
+    def share(self, *, box: str, team: str, mode: str = "read"):
+        """Share it with ``team``, ``mode`` ``"read"`` or ``"write"``; again changes the mode."""
+        return self._at("PUT", box, "/shares", body={"team": team, "mode": mode})
+
+    def unshare(self, *, box: str, team: str):
+        return self._at("DELETE", box, "/shares", body={"team": team})
+
+    def enable(self, *, box: str, capability: str = "code", memory_mb: int | None = None,
+               cell_timeout_ms: int | None = None, mcp: list | None = None,
+               attach_kode: bool | None = None):
+        """Turn ``capability`` (``"code"``, the only one) on; the settings given replace the kept
+        ones. ``attach_kode`` (server default true) attaches Kode's own tools as ``kode``."""
+        limits = _drop({"memoryMb": memory_mb, "cellTimeoutMs": cell_timeout_ms})
+        return self._at("PUT", box, f"/capabilities/{_seg(capability)}", body=_drop({
+            "limits": limits or None, "mcp": mcp, "attachKode": attach_kode}) or None)
+
+    def disable(self, *, box: str, capability: str = "code"):
+        """Its settings and files stay."""
+        return self._at("DELETE", box, f"/capabilities/{_seg(capability)}")
 
     def run(self, *, box: str, code: str, timeout_ms: int | None = None,
             request_id: str | None = None):
@@ -853,24 +810,14 @@ class CodeBoxes:
     def checkpoint(self, *, box: str):
         return self._at("POST", box, "/checkpoint")
 
-    def snapshots(self, *, box: str):
-        return self._at("GET", box, "/snapshots")
-
-    def take_snapshot(self, *, box: str, message: str | None = None, tag: str | None = None):
-        return self._at("POST", box, "/snapshots", body=_drop({"message": message, "tag": tag}))
-
-    def restore(self, *, box: str, snapshot: str):
-        """``snapshot`` is a version, a tag or a snapshot id."""
-        return self._at("POST", box, "/restore", body={"from": snapshot})
-
     def _at(self, method: str, box: str, tail: str = "", body=None, query: dict | None = None):
         team, name = _owned(box)
-        return self._c.request(method, f"/v1/code-boxes/{_seg(name)}{tail}", body=body,
+        return self._c.request(method, f"/v1/boxes/{_seg(name)}{tail}", body=body,
                                query={"owner": team, **(query or {})})
 
 
 class McpServers:
-    """MCP servers that code boxes attach, over ``/v1/mcp-servers``. A server is named
+    """MCP servers that boxes attach, over ``/v1/mcp-servers``. A server is named
     ``"name"``, ``"team/name"`` or by its id. A var is ``{"name", "default"?, "secret"?,
     "description"?}``; ``${NAME}`` in ``url`` or ``headers`` is filled from it."""
 
@@ -933,17 +880,14 @@ class BrowserSandboxes:
     def create(self, *, sandbox: str, size_gb: int, locale: str | None = None,
                timezone: str | None = None, viewport: dict | None = None, tabs: int | None = None,
                memory_mb: int | None = None, running: bool | None = None,
-               idle_stop_minutes: int | None = None, from_box: str | None = None,
-               from_snapshot: str | None = None):
-        """201; it starts running unless ``running`` is false. ``viewport`` is ``{"width", "height"}``;
-        ``from_box`` (a sandbox, with ``from_snapshot``) starts it as a copy of a snapshot."""
+               idle_stop_minutes: int | None = None):
+        """201; it starts running unless ``running`` is false. ``viewport`` is ``{"width", "height"}``."""
         team, name = _owned(sandbox)
         limits = _drop({"tabs": tabs, "memoryMb": memory_mb})
         return self._c.request("POST", "/v1/browser-sandboxes", body=_drop({
             "name": name, "team": team, "sizeGb": size_gb, "locale": locale, "timezone": timezone,
             "viewport": viewport, "limits": limits or None, "running": running,
-            "idleStopMinutes": idle_stop_minutes,
-            "from": _drop({"box": from_box, "snapshot": from_snapshot}) if from_box else None}))
+            "idleStopMinutes": idle_stop_minutes}))
 
     def list(self, *, team: str | None = None):
         return self._c.request("GET", "/v1/browser-sandboxes", query={"team": team})
@@ -1074,16 +1018,6 @@ class BrowserSandboxes:
         """``"take"``: a person takes control from the agent; ``"release"`` hands it back."""
         return self._at("POST", sandbox, "/control", body={"action": action})
 
-    def snapshots(self, *, sandbox: str):
-        return self._at("GET", sandbox, "/snapshots")
-
-    def take_snapshot(self, *, sandbox: str, message: str | None = None, tag: str | None = None):
-        return self._at("POST", sandbox, "/snapshots", body=_drop({"message": message, "tag": tag}))
-
-    def restore(self, *, sandbox: str, snapshot: str):
-        """``snapshot`` is a version, a tag or a snapshot id."""
-        return self._at("POST", sandbox, "/restore", body={"from": snapshot})
-
     def _at(self, method: str, sandbox: str, tail: str = "", body=None):
         team, name = _owned(sandbox)
         return self._c.request(method, f"/v1/browser-sandboxes/{_seg(name)}{tail}", body=body,
@@ -1147,6 +1081,10 @@ class ToolBoxes:
         """Give control to ``agent`` (``token:<id16>`` or ``netgroup:<name>``); ``None`` frees it for
         the next agent that opens a control door."""
         return self._at("POST", box, "/handoff", body={"agent": agent})
+
+    def control(self, *, box: str, action: str):
+        """``"take"``: a person takes control of the box; ``"release"`` hands it back."""
+        return self._at("POST", box, "/control", body={"action": action})
 
     def upgrade(self, *, box: str):
         """Move a stopped box to its kind's newest version (empties the journal)."""

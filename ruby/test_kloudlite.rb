@@ -71,6 +71,24 @@ class KloudliteTest < Minitest::Test
     assert_equal({ "code" => "cube(1)", "out" => ["a.png"] }, f.seen[1][:body])
   end
 
+  def test_boxes_routes_and_no_snapshots
+    f = fake { |_s| [200, {}] }
+    @kl.boxes.create(box: "acme/notes", size_gb: 2, capabilities: ["code"])
+    assert_equal ["/v1/boxes", { "name" => "notes", "team" => "acme", "size_gb" => 2, "capabilities" => ["code"] }],
+                 [f.seen[0][:path], f.seen[0][:body]]
+    @kl.boxes.enable(box: "notes", memory_mb: 256)
+    assert_equal ["PUT", "/v1/boxes/notes/capabilities/code", { "limits" => { "memoryMb" => 256 } }],
+                 [f.seen[1][:method], f.seen[1][:path].split("?").first, f.seen[1][:body]]
+    @kl.boxes.disable(box: "notes")
+    assert_equal ["DELETE", "/v1/boxes/notes/capabilities/code"], [f.seen[2][:method], f.seen[2][:path].split("?").first]
+    @kl.tool_boxes.control(box: "cad", action: "take")
+    assert_equal ["/v1/tool-boxes/cad/control", { "action" => "take" }], [f.seen[3][:path].split("?").first, f.seen[3][:body]]
+    %i[snapshots take_snapshot restore].each do |gone|
+      refute_respond_to @kl.boxes, gone
+      refute_respond_to @kl.browser_sandboxes, gone
+    end
+  end
+
   def test_export_answers_paths_and_download_reads_1mib_chunks
     big = "x" * (1024 * 1024)
     f = fake do |s|

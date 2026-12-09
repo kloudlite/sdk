@@ -102,3 +102,20 @@ test("askHuman calls again while the state is waiting", async () => {
   assert.deepEqual(f.seen[0].body, { action: "ask_human", reason: "captcha", wait_secs: 300 });
   f.close();
 });
+
+test("boxes routes and no snapshots", async () => {
+  const f = await fake(() => [200, {}]);
+  await f.kl.boxes.create({ box: "acme/notes", sizeGb: 2, capabilities: ["code"] });
+  assert.deepEqual([f.seen[0].path, f.seen[0].body], ["/v1/boxes", { name: "notes", team: "acme", size_gb: 2, capabilities: ["code"] }]);
+  await f.kl.boxes.enable({ box: "notes", memoryMb: 256 });
+  assert.deepEqual([f.seen[1].method, f.seen[1].path, f.seen[1].body], ["PUT", "/v1/boxes/notes/capabilities/code", { limits: { memoryMb: 256 } }]);
+  await f.kl.boxes.disable({ box: "notes" });
+  assert.deepEqual([f.seen[2].method, f.seen[2].path], ["DELETE", "/v1/boxes/notes/capabilities/code"]);
+  await f.kl.toolBoxes.control({ box: "cad", action: "take" });
+  assert.deepEqual([f.seen[3].path, f.seen[3].body], ["/v1/tool-boxes/cad/control", { action: "take" }]);
+  for (const gone of ["snapshots", "takeSnapshot", "restore", "clone"]) {
+    assert.equal(gone in f.kl.boxes, false);
+    assert.equal(gone in f.kl.browserSandboxes, false);
+  }
+  f.close();
+});

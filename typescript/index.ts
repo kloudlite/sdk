@@ -27,7 +27,7 @@ if (typeof fetch !== "function" || typeof AbortSignal?.timeout !== "function") {
   throw new Error("kloudlite SDK needs fetch and AbortSignal.timeout: Node 20.16+ or Bun");
 }
 
-export const VERSION = "0.8.0";
+export const VERSION = "0.9.0";
 const USER_AGENT = `kloudlite-sdk-typescript/${VERSION}`;
 const NO_LOGIN = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login";
 
@@ -124,8 +124,7 @@ export class Kloudlite {
   readonly connectors: Connectors;
   readonly capsules: Capsules;
   readonly pipelines: Pipelines;
-  readonly staticSandboxes: StaticSandboxes;
-  readonly codeBoxes: CodeBoxes;
+  readonly boxes: Boxes;
   readonly mcpServers: McpServers;
   readonly browserSandboxes: BrowserSandboxes;
   readonly toolBoxes: ToolBoxes;
@@ -156,8 +155,7 @@ export class Kloudlite {
     this.connectors = new Connectors(this);
     this.capsules = new Capsules(this);
     this.pipelines = new Pipelines(this);
-    this.staticSandboxes = new StaticSandboxes(this);
-    this.codeBoxes = new CodeBoxes(this);
+    this.boxes = new Boxes(this);
     this.mcpServers = new McpServers(this);
     this.browserSandboxes = new BrowserSandboxes(this);
     this.toolBoxes = new ToolBoxes(this);
@@ -536,7 +534,7 @@ export class Ide {
     return this.run("container_push", { src, dst });
   }
 
-  /** @internal Also the code-box door's `POST /cells`. */
+  /** @internal Also the box door's `POST /cells`. */
   async http<T = unknown>(method: string, path: string, body?: ToolArgs): Promise<T> {
     const headers: Record<string, string> = { "User-Agent": USER_AGENT, Accept: "application/json" };
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
@@ -1062,92 +1060,12 @@ export interface RunResult {
   capsule: string;
 }
 
-/** A static sandbox: `"name"` (your own), `"team/name"` (a team's), or its id. */
-export interface StaticSandboxRef {
-  sandbox: string;
-}
-
-/** What a snapshot of a static sandbox, code box or browser sandbox takes. */
-export interface AgentSnapshot {
-  message?: string;
-  tag?: string;
-}
-
-/** Storage-only sandboxes of files, over `/v1/static-sandboxes`. */
-export class StaticSandboxes {
-  constructor(private readonly c: Kloudlite) {}
-
-  /** 201 with the sandbox (its `id`); `fromSandbox` (`[owner/]name[@ref]`) makes it a clone of that snapshot (202). */
-  create({ sandbox, sizeGb, description, labels, fromSandbox }: StaticSandboxRef & {
-    sizeGb: number;
-    description?: string;
-    labels?: Record<string, string>;
-    fromSandbox?: string;
-  }) {
-    const [team, name] = owned(sandbox);
-    return this.c.request("POST", "/v1/static-sandboxes", { name, team, size_gb: sizeGb, description, labels, from: fromSandbox });
-  }
-
-  /** Your sandboxes (or `team`'s); `shared` adds those shared with you. */
-  list({ team, shared }: { team?: string; shared?: boolean } = {}) {
-    return this.c.request<unknown[]>("GET", "/v1/static-sandboxes", undefined, { team, shared: shared ? "1" : undefined });
-  }
-
-  get({ sandbox }: StaticSandboxRef) {
-    return this.at("GET", sandbox);
-  }
-
-  /** 202; its files and snapshots go with it. */
-  delete({ sandbox }: StaticSandboxRef) {
-    return this.at("DELETE", sandbox);
-  }
-
-  /** Grow while the quota has room; a shrink below the bytes it holds is a 409. */
-  resize({ sandbox, sizeGb }: StaticSandboxRef & { sizeGb: number }) {
-    return this.at("PUT", sandbox, "/size", { size_gb: sizeGb });
-  }
-
-  /** Share it with `team`, `mode` `"read"` (default) or `"write"`; again changes the mode. */
-  share({ sandbox, team, mode = "read" }: StaticSandboxRef & { team: string; mode?: "read" | "write" }) {
-    return this.at("PUT", sandbox, "/shares", { team, mode });
-  }
-
-  unshare({ sandbox, team }: StaticSandboxRef & { team: string }) {
-    return this.at("DELETE", sandbox, "/shares", { team });
-  }
-
-  /** Its snapshots, newest first. */
-  snapshots({ sandbox }: StaticSandboxRef) {
-    return this.at<unknown[]>("GET", sandbox, "/snapshots");
-  }
-
-  takeSnapshot({ sandbox, message, tag }: StaticSandboxRef & AgentSnapshot) {
-    return this.at("POST", sandbox, "/snapshots", { message, tag });
-  }
-
-  /** Put `snapshot` (a version, a tag or a snapshot id) back in place (202). */
-  restore({ sandbox, snapshot }: StaticSandboxRef & { snapshot: string }) {
-    return this.at("POST", sandbox, "/restore", { from: snapshot });
-  }
-
-  /** A new sandbox `to` (`"team/name"` for a team's) from `snapshot`, else the newest (202). */
-  clone({ sandbox, to, snapshot, sizeGb }: StaticSandboxRef & { to: string; snapshot?: string; sizeGb?: number }) {
-    const [team, name] = owned(to);
-    return this.at("POST", sandbox, "/clone", { to: name, team, from: snapshot, size_gb: sizeGb });
-  }
-
-  private at<T = unknown>(method: string, sandbox: string, tail = "", body?: unknown) {
-    const [owner, name] = owned(sandbox);
-    return this.c.request<T>(method, `/v1/static-sandboxes/${seg(name)}${tail}`, body, { owner });
-  }
-}
-
-/** A code box: `"name"`, `"team/name"`, or its id (`cb-…`). */
-export interface CodeBoxRef {
+/** A box: `"name"` (your own), `"team/name"` (a team's), or its id. */
+export interface BoxRef {
   box: string;
 }
 
-/** An MCP server attached to a code box, under `as` (default the server's name). */
+/** An MCP server attached to a box, under `as` (default the server's name). */
 export interface McpAttachment {
   /** The server's id. */
   server: string;
@@ -1156,46 +1074,71 @@ export interface McpAttachment {
   tools?: string[];
 }
 
-/** JavaScript runtimes whose saved names and files outlive each cell, over `/v1/code-boxes`. */
-export class CodeBoxes {
+/** The settings of a box's `code` capability (see `Boxes.enable`). */
+export interface CodeSettings {
+  limits?: { memoryMb?: number; cellTimeoutMs?: number };
+  mcp?: McpAttachment[];
+  attachKode?: boolean;
+}
+
+/** Boxes, over `/v1/boxes`: a folder of files on a volume of its own size cap, with no VM. With its `code` capability on it also runs JavaScript cells over the files, and the names a cell saves outlive it. */
+export class Boxes {
   constructor(private readonly c: Kloudlite) {}
 
-  /** 201 with the box. `fromBox` (with `fromSnapshot`, else its newest) makes a clone; `attachKode` (server default true) attaches Kode's own tools as `kode`. */
-  create({ box, sizeGb, memoryMb, cellTimeoutMs, fromBox, fromSnapshot, mcp, attachKode }: CodeBoxRef & {
-    sizeGb?: number;
-    memoryMb?: number;
-    cellTimeoutMs?: number;
-    fromBox?: string;
-    fromSnapshot?: string;
-    mcp?: McpAttachment[];
-    attachKode?: boolean;
-  }) {
+  /** 201 with the box. `capabilities` (`["code"]`) turns on what it does beyond holding files; `code` is the settings of `enable`. */
+  create({ box, sizeGb, capabilities, code }: BoxRef & { sizeGb: number; capabilities?: string[]; code?: CodeSettings }) {
     const [team, name] = owned(box);
-    const limits = memoryMb === undefined && cellTimeoutMs === undefined ? undefined : { memoryMb, cellTimeoutMs };
-    return this.c.request("POST", "/v1/code-boxes", {
-      name, team, sizeGb, limits, from: fromBox ? { box: fromBox, snapshot: fromSnapshot } : undefined, mcp, attachKode,
-    });
+    return this.c.request("POST", "/v1/boxes", { name, team, size_gb: sizeGb, capabilities, code });
   }
 
-  list({ team }: { team?: string } = {}) {
-    return this.c.request<unknown[]>("GET", "/v1/code-boxes", undefined, { team });
+  /** Your boxes (or `team`'s); `shared` adds those shared with you. */
+  list({ team, shared }: { team?: string; shared?: boolean } = {}) {
+    return this.c.request<unknown[]>("GET", "/v1/boxes", undefined, { team, shared: shared ? "1" : undefined });
   }
 
-  get({ box }: CodeBoxRef) {
+  get({ box }: BoxRef) {
     return this.at("GET", box);
   }
 
-  /** 202; its saved state and snapshots go with it. */
-  delete({ box }: CodeBoxRef) {
+  /** 202; its files and saved state go with it. */
+  delete({ box }: BoxRef) {
     return this.at("DELETE", box);
   }
 
-  resize({ box, sizeGb }: CodeBoxRef & { sizeGb: number }) {
-    return this.at("PUT", box, "/size", { sizeGb });
+  /** Grow while the quota has room; a shrink below the bytes it holds is a 409. */
+  resize({ box, sizeGb }: BoxRef & { sizeGb: number }) {
+    return this.at("PUT", box, "/size", { size_gb: sizeGb });
+  }
+
+  /** Share it with `team`, `mode` `"read"` (default) or `"write"`; again changes the mode. */
+  share({ box, team, mode = "read" }: BoxRef & { team: string; mode?: "read" | "write" }) {
+    return this.at("PUT", box, "/shares", { team, mode });
+  }
+
+  unshare({ box, team }: BoxRef & { team: string }) {
+    return this.at("DELETE", box, "/shares", { team });
+  }
+
+  /** Turn `capability` (`"code"`, the only one, by default) on; the settings given replace the kept ones. `attachKode` (server default true) attaches Kode's own tools as `kode`. */
+  enable({ box, capability = "code", memoryMb, cellTimeoutMs, mcp, attachKode }: BoxRef & {
+    capability?: string;
+    memoryMb?: number;
+    cellTimeoutMs?: number;
+    mcp?: McpAttachment[];
+    attachKode?: boolean;
+  }) {
+    const limits = memoryMb === undefined && cellTimeoutMs === undefined ? undefined : { memoryMb, cellTimeoutMs };
+    const body = limits === undefined && mcp === undefined && attachKode === undefined ? undefined : { limits, mcp, attachKode };
+    return this.at("PUT", box, `/capabilities/${seg(capability)}`, body);
+  }
+
+  /** Its settings and files stay. */
+  disable({ box, capability = "code" }: BoxRef & { capability?: string }) {
+    return this.at("DELETE", box, `/capabilities/${seg(capability)}`);
   }
 
   /** Run one cell: a door from `POST /door`, then `POST {url}/cells`. A retry with the same `requestId` (a fresh one by default) answers the first run's answer. */
-  async run<T = unknown>({ box, code, timeoutMs, requestId }: CodeBoxRef & { code: string; timeoutMs?: number; requestId?: string }): Promise<T> {
+  async run<T = unknown>({ box, code, timeoutMs, requestId }: BoxRef & { code: string; timeoutMs?: number; requestId?: string }): Promise<T> {
     const door = await this.at<{ url: string; token: string }>("POST", box, "/door");
     return new Ide({ url: door.url, token: door.token }).http<T>("POST", "/cells", {
       code, timeoutMs, requestId: requestId ?? crypto.randomUUID(),
@@ -1203,54 +1146,41 @@ export class CodeBoxes {
   }
 
   /** Replace the box's MCP attachments. */
-  setMcp({ box, attachments }: CodeBoxRef & { attachments: McpAttachment[] }) {
+  setMcp({ box, attachments }: BoxRef & { attachments: McpAttachment[] }) {
     return this.at("PUT", box, "/mcp", attachments);
   }
 
   /** Change one attachment's var overrides or tools; each given replaces. */
-  updateMcp({ box, alias, vars, tools }: CodeBoxRef & { alias: string; vars?: Record<string, string>; tools?: string[] }) {
+  updateMcp({ box, alias, vars, tools }: BoxRef & { alias: string; vars?: Record<string, string>; tools?: string[] }) {
     return this.at("PATCH", box, `/mcp/${seg(alias)}`, { vars, tools });
   }
 
-  detachMcp({ box, alias }: CodeBoxRef & { alias: string }) {
+  detachMcp({ box, alias }: BoxRef & { alias: string }) {
     return this.at("DELETE", box, `/mcp/${seg(alias)}`);
   }
 
   /** Check one attachment with its effective vars. */
-  checkMcp({ box, alias }: CodeBoxRef & { alias: string }) {
+  checkMcp({ box, alias }: BoxRef & { alias: string }) {
     return this.at("POST", box, `/mcp/${seg(alias)}/check`);
   }
 
   /** The saved names with kind and size; with `name`, that one's value. */
-  state({ box, name }: CodeBoxRef & { name?: string }) {
+  state({ box, name }: BoxRef & { name?: string }) {
     return this.at("GET", box, "/state", undefined, { name });
   }
 
   /** The ledger entries after cell `since` (default 0). */
-  ledger({ box, since }: CodeBoxRef & { since?: number }) {
+  ledger({ box, since }: BoxRef & { since?: number }) {
     return this.at<unknown[]>("GET", box, "/ledger", undefined, { since });
   }
 
-  checkpoint({ box }: CodeBoxRef) {
+  checkpoint({ box }: BoxRef) {
     return this.at("POST", box, "/checkpoint");
-  }
-
-  snapshots({ box }: CodeBoxRef) {
-    return this.at<unknown[]>("GET", box, "/snapshots");
-  }
-
-  takeSnapshot({ box, message, tag }: CodeBoxRef & AgentSnapshot) {
-    return this.at("POST", box, "/snapshots", { message, tag });
-  }
-
-  /** `snapshot` is a version, a tag or a snapshot id. */
-  restore({ box, snapshot }: CodeBoxRef & { snapshot: string }) {
-    return this.at("POST", box, "/restore", { from: snapshot });
   }
 
   private at<T = unknown>(method: string, box: string, tail = "", body?: unknown, query: Query = {}) {
     const [owner, name] = owned(box);
-    return this.c.request<T>(method, `/v1/code-boxes/${seg(name)}${tail}`, body, { owner, ...query });
+    return this.c.request<T>(method, `/v1/boxes/${seg(name)}${tail}`, body, { owner, ...query });
   }
 }
 
@@ -1276,7 +1206,7 @@ export interface McpServerFields {
   protocolVersion?: string;
 }
 
-/** MCP servers that code boxes attach, over `/v1/mcp-servers`. */
+/** MCP servers that boxes attach, over `/v1/mcp-servers`. */
 export class McpServers {
   constructor(private readonly c: Kloudlite) {}
 
@@ -1375,8 +1305,8 @@ export interface BrowserSandboxRef {
 export class BrowserSandboxes {
   constructor(private readonly c: Kloudlite) {}
 
-  /** 201; it starts running unless `running` is false. `fromBox` (a sandbox, with `fromSnapshot`) starts it as a copy of a snapshot. */
-  create({ sandbox, sizeGb, locale, timezone, viewport, tabs, memoryMb, running, idleStopMinutes, fromBox, fromSnapshot }: BrowserSandboxRef & {
+  /** 201; it starts running unless `running` is false. */
+  create({ sandbox, sizeGb, locale, timezone, viewport, tabs, memoryMb, running, idleStopMinutes }: BrowserSandboxRef & {
     sizeGb: number;
     locale?: string;
     timezone?: string;
@@ -1385,14 +1315,11 @@ export class BrowserSandboxes {
     memoryMb?: number;
     running?: boolean;
     idleStopMinutes?: number;
-    fromBox?: string;
-    fromSnapshot?: string;
   }) {
     const [team, name] = owned(sandbox);
     const limits = tabs === undefined && memoryMb === undefined ? undefined : { tabs, memoryMb };
     return this.c.request("POST", "/v1/browser-sandboxes", {
       name, team, sizeGb, locale, timezone, viewport, limits, running, idleStopMinutes,
-      from: fromBox ? { box: fromBox, snapshot: fromSnapshot } : undefined,
     });
   }
 
@@ -1529,19 +1456,6 @@ export class BrowserSandboxes {
     return this.at("POST", sandbox, "/control", { action });
   }
 
-  snapshots({ sandbox }: BrowserSandboxRef) {
-    return this.at<unknown[]>("GET", sandbox, "/snapshots");
-  }
-
-  takeSnapshot({ sandbox, message, tag }: BrowserSandboxRef & AgentSnapshot) {
-    return this.at("POST", sandbox, "/snapshots", { message, tag });
-  }
-
-  /** `snapshot` is a version, a tag or a snapshot id. */
-  restore({ sandbox, snapshot }: BrowserSandboxRef & { snapshot: string }) {
-    return this.at("POST", sandbox, "/restore", { from: snapshot });
-  }
-
   private at<T = unknown>(method: string, sandbox: string, tail = "", body?: unknown) {
     const [owner, name] = owned(sandbox);
     return this.c.request<T>(method, `/v1/browser-sandboxes/${seg(name)}${tail}`, body, { owner });
@@ -1652,6 +1566,11 @@ export class ToolBoxes {
   /** Give control to `agent` (`token:<id16>` or `netgroup:<name>`); `null` frees it for the next agent that opens a control door. */
   handoff({ box, agent }: ToolBoxRef & { agent: string | null }) {
     return this.at("POST", box, "/handoff", { agent });
+  }
+
+  /** `"take"`: a person takes control of the box; `"release"` hands it back. */
+  control({ box, action }: ToolBoxRef & { action: "take" | "release" }) {
+    return this.at("POST", box, "/control", { action });
   }
 
   /** Move a stopped box to its kind's newest version (empties the journal). */

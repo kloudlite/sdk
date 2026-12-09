@@ -36,7 +36,7 @@ import (
 	"time"
 )
 
-const Version = "0.8.0"
+const Version = "0.9.0"
 
 // NoLogin is the error of a client with no token.
 const NoLogin = "no Kloudlite login: pass token=, set KLOUDLITE_TOKEN, or run kloudlite login"
@@ -76,8 +76,7 @@ type Client struct {
 	Capsules     *Capsules
 	Pipelines    *Pipelines
 
-	StaticSandboxes  *StaticSandboxes
-	CodeBoxes        *CodeBoxes
+	Boxes            *Boxes
 	MCPServers       *MCPServers
 	BrowserSandboxes *BrowserSandboxes
 	ToolBoxes        *ToolBoxes
@@ -148,8 +147,7 @@ func New(opts Options) *Client {
 	c.Connectors = &Connectors{c}
 	c.Capsules = &Capsules{c}
 	c.Pipelines = &Pipelines{c}
-	c.StaticSandboxes = &StaticSandboxes{c}
-	c.CodeBoxes = &CodeBoxes{c}
+	c.Boxes = &Boxes{c}
 	c.MCPServers = &MCPServers{c}
 	c.BrowserSandboxes = &BrowserSandboxes{c}
 	c.ToolBoxes = &ToolBoxes{c}

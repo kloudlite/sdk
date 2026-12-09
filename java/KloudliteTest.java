@@ -157,6 +157,26 @@ public class KloudliteTest {
         }
     }
 
+    static void boxesRoutesAndNoSnapshots() throws Exception {
+        try (Fake f = new Fake(s -> ok("{}"))) {
+            f.kl.boxes().create(new Kloudlite.CreateBox().box("acme/notes").sizeGb(2).capabilities("code"));
+            eq("/v1/boxes", f.seen.get(0).path());
+            eq(Map.of("name", "notes", "team", "acme", "size_gb", 2L, "capabilities", List.of("code")), f.seen.get(0).body());
+            f.kl.boxes().enable(new Kloudlite.EnableCapability().box("notes").memoryMb(256));
+            eq("/v1/boxes/notes/capabilities/code", f.seen.get(1).path());
+            eq(Map.of("limits", Map.of("memoryMb", 256L)), f.seen.get(1).body());
+            f.kl.boxes().disable("notes", null);
+            eq("/v1/boxes/notes/capabilities/code", f.seen.get(2).path());
+            f.kl.toolBoxes().control("cad", "take");
+            eq("/v1/tool-boxes/cad/control", f.seen.get(3).path());
+            eq(Map.of("action", "take"), f.seen.get(3).body());
+            for (Class<?> c : new Class<?>[] {Kloudlite.Boxes.class, Kloudlite.BrowserSandboxes.class})
+                for (java.lang.reflect.Method m : c.getDeclaredMethods())
+                    if (List.of("snapshots", "takeSnapshot", "restore", "clone").contains(m.getName()))
+                        throw new AssertionError(c.getSimpleName() + " still has " + m.getName());
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         actOpensAControlDoorThenPostsToActPath();
         exportAnswersPathsAndDownloadReadsInChunks();
@@ -164,6 +184,7 @@ public class KloudliteTest {
         lifecycleRoutesAndACodedRefusalCarryCodeAndHint();
         browserTargetsFlattenAndAServerHintWins();
         askHumanCallsAgainWhileWaiting();
-        System.out.println("ok: 6 passed");
+        boxesRoutesAndNoSnapshots();
+        System.out.println("ok: 7 passed");
     }
 }

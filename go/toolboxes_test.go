@@ -194,3 +194,27 @@ func TestAskHumanCallsAgainWhileWaiting(t *testing.T) {
 	eq(t, len(log()), 3)
 	eq(t, log()[0].Body, map[string]any{"action": "ask_human", "reason": "captcha", "wait_secs": float64(300)})
 }
+
+func TestBoxesRoutes(t *testing.T) {
+	kl, _, log := fake(t, func(s seen) (int, any) { return 200, map[string]any{} })
+	if _, err := kl.Boxes.Create(CreateBox{Box: "acme/notes", SizeGb: 2, Capabilities: []string{"code"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kl.Boxes.Enable("notes", "", BoxCode{MemoryMb: 256}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kl.Boxes.Disable("notes", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kl.ToolBoxes.Control("cad", "take"); err != nil {
+		t.Fatal(err)
+	}
+	l := log()
+	eq(t, []string{l[0].Method, l[0].Path}, []string{"POST", "/v1/boxes"})
+	eq(t, l[0].Body, map[string]any{"name": "notes", "team": "acme", "size_gb": float64(2), "capabilities": []any{"code"}})
+	eq(t, []string{l[1].Method, l[1].Path}, []string{"PUT", "/v1/boxes/notes/capabilities/code"})
+	eq(t, l[1].Body, map[string]any{"limits": map[string]any{"memoryMb": float64(256)}})
+	eq(t, []string{l[2].Method, l[2].Path}, []string{"DELETE", "/v1/boxes/notes/capabilities/code"})
+	eq(t, []string{l[3].Path}, []string{"/v1/tool-boxes/cad/control"})
+	eq(t, l[3].Body, map[string]any{"action": "take"})
+}

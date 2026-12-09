@@ -96,6 +96,23 @@ class ToolBoxTest(unittest.TestCase):
         self.assertEqual((cm.exception.status, cm.exception.code), (409, "RUNNING_LIMIT"))
         self.assertIn("stop another", cm.exception.hint)
 
+    def test_boxes_routes_and_no_snapshots(self):
+        f = Fake(lambda s: (200, {}))
+        self.addCleanup(f.close)
+        f.kl.boxes.create(box="acme/notes", size_gb=2, capabilities=["code"])
+        self.assertEqual((f.seen[0]["path"], f.seen[0]["body"]), (
+            "/v1/boxes", {"name": "notes", "team": "acme", "size_gb": 2, "capabilities": ["code"]}))
+        f.kl.boxes.enable(box="notes", memory_mb=256)
+        self.assertEqual((f.seen[1]["method"], f.seen[1]["path"], f.seen[1]["body"]), (
+            "PUT", "/v1/boxes/notes/capabilities/code", {"limits": {"memoryMb": 256}}))
+        f.kl.boxes.disable(box="notes")
+        self.assertEqual((f.seen[2]["method"], f.seen[2]["path"]), ("DELETE", "/v1/boxes/notes/capabilities/code"))
+        f.kl.tool_boxes.control(box="cad", action="take")
+        self.assertEqual((f.seen[3]["path"], f.seen[3]["body"]), ("/v1/tool-boxes/cad/control", {"action": "take"}))
+        for gone in ("snapshots", "take_snapshot", "restore", "clone"):
+            self.assertFalse(hasattr(f.kl.boxes, gone))
+            self.assertFalse(hasattr(f.kl.browser_sandboxes, gone))
+
     def test_browser_targets_flatten_and_server_hint_wins(self):
         f = Fake(lambda s: (400, {"code": "AMBIGUOUS", "message": "3 match", "hint": "add nth"})
                  if s["body"].get("action") == "click" else (200, {"ok": True}))
